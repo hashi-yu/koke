@@ -187,7 +187,7 @@ fn make_file_targets_and_implicit_rules_are_skipped() {
 fn incomplete_makefile_is_not_checked() {
     let source = sh("make anything");
     assert_eq!(run(&[("Makefile", "include common.mk\n")], &source), []);
-    assert_eq!(run(&[("Makefile", "%.o: %.c\n")], &source), []);
+    assert_eq!(run(&[("Makefile", "run-%:\n")], &source), []);
 }
 
 #[test]

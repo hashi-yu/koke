@@ -49,7 +49,8 @@ pub struct MakefileManifest {
     pub path: RepoPath,
     /// Explicit targets and `.PHONY` prerequisites.
     pub targets: BTreeSet<String>,
-    /// `false` when an `include`, pattern rule, `.DEFAULT` rule, or `$`-expanded line may
+    /// `false` when an `include`, a `.DEFAULT` rule, a function call such as `$(eval ...)`, or a
+    /// pattern rule or `$`-expanded target that could produce a name without `.` or `/` may
     /// define targets that `targets` lacks.
     pub is_complete: bool,
 }
@@ -188,7 +189,6 @@ pub fn parse_makefile(path: RepoPath, source: &str) -> MakefileManifest {
             continue;
         }
         match (first_word, words.next()) {
-            ("", _) => continue,
             ("include" | "-include" | "sinclude", _) => {
                 is_complete = false;
                 continue;
@@ -197,21 +197,29 @@ pub fn parse_makefile(path: RepoPath, source: &str) -> MakefileManifest {
                 in_define = true;
                 continue;
             }
+            // Blank lines and directives that define no rules.
+            (
+                "" | "ifeq" | "ifneq" | "ifdef" | "ifndef" | "else" | "endif" | "vpath" | "export"
+                | "unexport" | "override" | "undefine" | "private",
+                _,
+            ) => continue,
             _ => {}
         }
-        // A function call such as `$(eval ...)` can define rules.
-        if line.starts_with('$') {
-            is_complete = false;
-            continue;
-        }
         let Some((names, prerequisites)) = split_rule(line) else {
+            // A function call such as `$(eval ...)` can define rules; messages cannot.
+            let is_message = ["$(error ", "$(warning ", "$(info "]
+                .iter()
+                .any(|call| line.starts_with(call));
+            is_complete &= is_message || !line.starts_with('$');
             continue;
         };
-        if names.contains(['$', '%']) {
-            is_complete = false;
-            continue;
-        }
         for name in names.split_whitespace().filter(|name| *name != "&") {
+            if name.contains(['$', '%']) {
+                // A pattern or expanded name with a literal `.` or `/` only ever names a file,
+                // and file names are never checked.
+                is_complete &= literal_text(name).contains(['.', '/']);
+                continue;
+            }
             match name {
                 ".PHONY" => targets.extend(
                     prerequisites
@@ -284,6 +292,27 @@ fn split_rule(line: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+/// `name` without its `$(...)`, `${...}`, and `$x` variable references.
+fn literal_text(name: &str) -> String {
+    let mut literal = String::new();
+    let mut depth = 0usize;
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if depth == 0 => match chars.next() {
+                Some('(' | '{') => depth = 1,
+                Some('$') => literal.push('$'),
+                _ => {}
+            },
+            '(' | '{' if depth > 0 => depth += 1,
+            ')' | '}' if depth > 0 => depth -= 1,
+            _ if depth == 0 => literal.push(c),
+            _ => {}
+        }
+    }
+    literal
 }
 
 /// `.PHONY`, `.SUFFIXES`, and the other built-in special targets.
@@ -610,13 +639,28 @@ mod tests {
             "include common.mk\na:\n",
             "-include local.mk\n",
             "  sinclude local.mk\n",
-            "%.o: %.c\n",
+            "%: %.c\n",
+            "run-%:\n",
             "$(BIN): main.o\n",
+            "$(TARGET)-native:\n",
+            "$(foreach t,a b,$(eval $(t):))\n",
             "$(eval $(call template,a))\n",
             ".DEFAULT:\n\techo fallback\n",
         ] {
             assert!(!makefile(source).is_complete, "{source}");
         }
+    }
+
+    #[test]
+    fn makefile_rules_that_only_build_files_keep_it_complete() {
+        let manifest = makefile(
+            "$(error Not on a git repository)\n$(info building)\n$(warning old make)\n\
+             %.o: %.c\nbin/gh$(EXE): script/build$(EXE)\ntest/%.vim: nvim\n\
+             $(OUT)/lib.a: lib.o\nvpath %.h include:vendor\nifeq ($(OS),Windows_NT)\n\
+             endif\ntest:\n",
+        );
+        assert_eq!(names(&manifest.targets), ["test"]);
+        assert!(manifest.is_complete);
     }
 
     #[test]
