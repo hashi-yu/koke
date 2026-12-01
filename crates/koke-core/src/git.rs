@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -193,7 +193,7 @@ pub struct RemovedEnvKey {
 }
 
 /// Environment variables that Git history shows were removed from an env template, that no live
-/// env template defines, even in a comment, and that no file other than Markdown still names.
+/// env template defines, even in a comment, and that no live file other than Markdown names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvKeyHistory(BTreeMap<String, RemovedEnvKey>);
 
@@ -308,19 +308,20 @@ pub fn parse_env_history_patch(
     removed_keys
 }
 
-/// Reads which keys every live env template lost over its Git history, without keys that a file
-/// other than Markdown in the work tree still names, such as code that reads the variable with a
-/// default or a schema that moved it out of the template.
+/// Reads which keys every live env template lost over its Git history, without keys that one of
+/// `other_files` still names, such as code that reads the variable with a default or a schema
+/// that moved it out of the template. The snapshot passes every live file except Markdown.
 ///
 /// Returns empty history without running Git when there is no repository or no env template.
 ///
 /// # Errors
 ///
 /// Returns [`LoadError::Git`] when a history query fails.
-pub fn load_env_history(
+pub fn load_env_history<'a>(
     root: &Path,
     history_state: HistoryState,
     env_files: &[RepoPath],
+    other_files: impl IntoIterator<Item = &'a RepoPath>,
 ) -> Result<EnvKeyHistory, LoadError> {
     let has_commits = || {
         git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])
@@ -335,9 +336,8 @@ pub fn load_env_history(
         .filter_map(|path| fs::read_to_string(root.join(path.as_str())).ok())
         .flat_map(|source| parse_env_keys(&source))
         .collect();
-    let mut history = BTreeMap::new();
-    for env_file in env_files {
-        let log = git_stdout(
+    let log = |env_file: &RepoPath| {
+        git_stdout(
             root,
             &[
                 "--literal-pathspecs",
@@ -351,44 +351,92 @@ pub fn load_env_history(
                 "--",
                 env_file.as_str(),
             ],
-        )?;
-        for (key, removal) in parse_env_history_patch(env_file, &log, &live_keys) {
-            history.entry(key).or_insert(removal);
+        )
+    };
+    // Monorepos have many templates, and each `git log --follow` walks all history, so run a
+    // batch of them at a time.
+    let batch = std::thread::available_parallelism().map_or(4, usize::from);
+    let mut history = BTreeMap::new();
+    for files in env_files.chunks(batch) {
+        let logs: Vec<Result<Vec<u8>, LoadError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .iter()
+                .map(|env_file| scope.spawn(move || log(env_file)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for (env_file, log) in files.iter().zip(logs) {
+            for (key, removal) in parse_env_history_patch(env_file, &log?, &live_keys) {
+                history.entry(key).or_insert(removal);
+            }
         }
     }
-    let named = named_outside_markdown(root, history.keys())?;
-    history.retain(|key, _| !named.contains(key));
+    if !history.is_empty() {
+        let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
+        let named = named_in_files(root, &other_files, &history);
+        history.retain(|key, _| !named.contains(key));
+    }
     Ok(EnvKeyHistory(history))
 }
 
-/// The members of `keys` that some tracked or untracked, non-ignored text file other than
-/// Markdown names as a whole word, anywhere in the work tree.
-fn named_outside_markdown<'a>(
+/// The members of `keys` that some text file among `files` names as a whole word. Binary and
+/// unreadable files are skipped. Files are read on one thread per available core.
+fn named_in_files(
     root: &Path,
-    keys: impl Iterator<Item = &'a String>,
-) -> Result<BTreeSet<String>, LoadError> {
-    let mut args = vec!["grep", "--untracked", "-I", "-h", "-o", "-w", "-F"];
-    let patterns: Vec<&str> = keys.flat_map(|key| ["-e", key.as_str()]).collect();
-    if patterns.is_empty() {
-        return Ok(BTreeSet::new());
+    files: &[&RepoPath],
+    keys: &BTreeMap<String, RemovedEnvKey>,
+) -> BTreeSet<String> {
+    let named_in = |file: &RepoPath| -> BTreeSet<String> {
+        let Some(bytes) = read_text(&root.join(file.as_str())) else {
+            return BTreeSet::new();
+        };
+        bytes
+            .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+            // Every key starts with an upper-case letter.
+            .filter(|word| word.first().is_some_and(u8::is_ascii_uppercase))
+            .filter_map(|word| std::str::from_utf8(word).ok())
+            .filter(|word| keys.contains_key(*word))
+            .map(str::to_owned)
+            .collect()
+    };
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let chunk = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|files| scope.spawn(move || files.iter().flat_map(|f| named_in(f)).collect()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(
+                |handle: std::thread::ScopedJoinHandle<'_, BTreeSet<String>>| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                },
+            )
+            .collect()
+    })
+}
+
+/// The contents of the file at `path`, or `None` when it cannot be read or is binary: a NUL byte
+/// in the first 8000 bytes, the test Git uses. Binary files are not read past that prefix.
+fn read_text(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(8000).read_to_end(&mut bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
     }
-    args.extend(patterns);
-    args.extend([
-        "--",
-        ":(top)",
-        ":(top,exclude,icase)*.md",
-        ":(top,exclude,icase)*.markdown",
-    ]);
-    let output = git(root, &args).map_err(|error| git_error(&args[..1], error.to_string()))?;
-    // Exit status 1 means no file names any key.
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(git_error(&args[..1], stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect())
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The live env templates, in path order.
@@ -760,5 +808,22 @@ mod tests {
             found,
             [".env.example", "api/.env.sample", "web/.env.template"]
         );
+    }
+
+    #[test]
+    fn named_in_files_matches_whole_words_in_text_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.ts"), "process.env.OLD_KEY ?? MY_GONE_KEY_V2").unwrap();
+        let mut binary = b"\0".to_vec();
+        binary.extend_from_slice(b" BINARY_KEY");
+        fs::write(root.join("b.bin"), binary).unwrap();
+        let removed: BTreeMap<String, RemovedEnvKey> = ["OLD_KEY", "GONE_KEY", "BINARY_KEY"]
+            .into_iter()
+            .map(|key| (key.to_owned(), removed_in(".env.example", "c1")))
+            .collect();
+        let files = [path("a.ts"), path("b.bin"), path("missing.ts")];
+        let files: Vec<&RepoPath> = files.iter().collect();
+        assert_eq!(named_in_files(root, &files, &removed), keys(&["OLD_KEY"]));
     }
 }

@@ -92,7 +92,12 @@ pub fn load_snapshot(root: &Path, _config: &Config) -> Result<RepositorySnapshot
         .collect();
     let manifests = ManifestIndex::build(&live_files, &manifest_sources);
     let (history_state, git_paths) = load_git_history(root, &live_files)?;
-    let git_env_keys = load_env_history(root, history_state, &env_template_files(&live_files))?;
+    let git_env_keys = load_env_history(
+        root,
+        history_state,
+        &env_template_files(&live_files),
+        live_files.iter().filter(|path| !is_markdown(path)),
+    )?;
     Ok(RepositorySnapshot {
         live_files,
         live_dirs,
