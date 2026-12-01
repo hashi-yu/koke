@@ -122,6 +122,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn suppression_above_a_reference_definition_silences_it() {
+        let source =
+            "[a] [b]\n\n[a]: missing-a.md\n<!-- koke-ignore-next-line -->\n[b]: missing-b.md\n";
+        let snapshot = snapshot_with(&[("README.md", source)], &[]);
+        let doc = &snapshot.documents[&path("README.md")];
+        let diagnostics = analyze_document(doc, &snapshot, &Config::default());
+        assert_eq!(lines(&diagnostics), [("README.md", 3)]);
+    }
+
+    #[test]
     fn disabled_rules_do_not_run() {
         let snapshot = snapshot_with(&[("README.md", "[a](missing.md)\n")], &[]);
         let doc = &snapshot.documents[&path("README.md")];

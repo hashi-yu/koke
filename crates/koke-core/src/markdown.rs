@@ -1,14 +1,20 @@
 //! Markdown parsing into the facts rules check: headings, link destinations, HTML anchors, and
 //! suppression comments, each with exact source spans.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::types::{LineCol, RepoPath, RuleId, SourceSpan};
 
 const IGNORE_NEXT_LINE: &str = "koke-ignore-next-line";
+
+const GFM_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_GFM);
 
 /// Everything rules need to know about one Markdown file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +44,7 @@ pub enum LinkKind {
     /// `![alt](dest)`
     Image,
     /// `[label]: dest`, shared by every `[text][label]`, `[label]`, and `![alt][label]` use.
+    /// Recorded only when some link uses it, because an unused definition never renders.
     Definition,
 }
 
@@ -81,16 +88,13 @@ impl Suppression {
 #[must_use]
 pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
     let index = LineIndex::new(source);
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM;
-    let parser = Parser::new_ext(source, options);
+    let parser = Parser::new_ext(source, GFM_OPTIONS);
+    let definitions = definition_links(&parser, source, &index);
+    let mut used_labels = HashSet::new();
     let mut doc = ParsedDocument {
         path,
         headings: Vec::new(),
-        links: definition_links(&parser, source, &index),
+        links: Vec::new(),
         explicit_anchors: BTreeSet::new(),
         suppressions: Vec::new(),
     };
@@ -110,21 +114,33 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
+                id,
                 ..
-            }) => open_links.push(OpenLink {
-                kind: (link_type == LinkType::Inline).then_some(LinkKind::Inline),
-                dest: dest_url.into_string(),
-                text_end: range.start + "[".len(),
-            }),
+            }) => {
+                used_labels.extend(reference_label(link_type, &id));
+                let text_start = range.start + "[".len();
+                open_links.push(OpenLink::new(
+                    LinkKind::Inline,
+                    link_type,
+                    dest_url,
+                    text_start,
+                ));
+            }
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
+                id,
                 ..
-            }) => open_links.push(OpenLink {
-                kind: (link_type == LinkType::Inline).then_some(LinkKind::Image),
-                dest: dest_url.into_string(),
-                text_end: range.start + "![".len(),
-            }),
+            }) => {
+                used_labels.extend(reference_label(link_type, &id));
+                let text_start = range.start + "![".len();
+                open_links.push(OpenLink::new(
+                    LinkKind::Image,
+                    link_type,
+                    dest_url,
+                    text_start,
+                ));
+            }
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 doc.links
                     .extend(close_link(&mut open_links, source, &index, range));
@@ -145,24 +161,68 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
                     heading.push_str(&text);
                 }
             }
-            Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_) => {
+            Event::Start(Tag::HtmlBlock) => {
                 let html = &source[range.clone()];
-                collect_html_anchors(html, &mut doc.explicit_anchors);
-                collect_suppressions(html, range.start, &index, &mut doc.suppressions);
+                // GitHub anchors raw `<h1>`-`<h6>` headings too, in document order.
+                let span = index.span(range.clone());
+                doc.headings
+                    .extend(html_heading_texts(html).into_iter().map(|text| Heading {
+                        slug: slugger.slug(&text),
+                        text,
+                        span,
+                    }));
+                scan_html(html, range.start, &index, &mut doc);
+            }
+            Event::InlineHtml(_) => {
+                scan_html(&source[range.clone()], range.start, &index, &mut doc);
             }
             _ => {}
         }
     }
 
+    doc.links.extend(
+        definitions
+            .into_iter()
+            .filter(|(label, _)| used_labels.contains(label))
+            .map(|(_, link)| link),
+    );
     doc.links.sort_by_key(|link| link.span.byte_start);
     doc
 }
 
-fn definition_links(parser: &Parser<'_>, source: &str, index: &LineIndex<'_>) -> Vec<LinkRef> {
+/// The normalized label a reference-style link uses, if it is one.
+fn reference_label(link_type: LinkType, id: &str) -> Option<String> {
+    matches!(
+        link_type,
+        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+    )
+    .then(|| normalize_label(id))
+}
+
+/// Matches labels the way Markdown does: case-insensitive, internal whitespace collapsed.
+fn normalize_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn scan_html(html: &str, html_start: usize, index: &LineIndex<'_>, doc: &mut ParsedDocument) {
+    collect_html_anchors(html, &mut doc.explicit_anchors);
+    collect_suppressions(html, html_start, index, &mut doc.suppressions);
+}
+
+/// Every reference definition, keyed by normalized label.
+fn definition_links(
+    parser: &Parser<'_>,
+    source: &str,
+    index: &LineIndex<'_>,
+) -> Vec<(String, LinkRef)> {
     parser
         .reference_definitions()
         .iter()
-        .map(|(_, definition)| {
+        .map(|(label, definition)| {
             let range = definition.span.clone();
             let dest_span = source[range.clone()]
                 .find("]:")
@@ -171,12 +231,13 @@ fn definition_links(parser: &Parser<'_>, source: &str, index: &LineIndex<'_>) ->
                     literal_destination(source, after_colon..range.end, &definition.dest)
                 })
                 .map(|dest| index.span(dest));
-            LinkRef {
+            let link = LinkRef {
                 kind: LinkKind::Definition,
                 raw_dest: definition.dest.to_string(),
                 span: index.span(range),
                 dest_span,
-            }
+            };
+            (normalize_label(label), link)
         })
         .collect()
 }
@@ -218,6 +279,14 @@ struct OpenLink {
 }
 
 impl OpenLink {
+    fn new(kind: LinkKind, link_type: LinkType, dest: CowStr<'_>, text_start: usize) -> Self {
+        Self {
+            kind: (link_type == LinkType::Inline).then_some(kind),
+            dest: dest.into_string(),
+            text_end: text_start,
+        }
+    }
+
     fn is_image(&self) -> bool {
         self.kind == Some(LinkKind::Image)
     }
@@ -280,6 +349,60 @@ fn collect_html_anchors(html: &str, anchors: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+/// Text of each `<h1>`-`<h6>` element in raw HTML, with tags stripped and basic entities decoded.
+fn html_heading_texts(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut texts = Vec::new();
+    let mut cursor = 0;
+    while let Some(found) = lower[cursor..].find("<h") {
+        let start = cursor + found;
+        cursor = start + "<h".len();
+        let bytes = lower.as_bytes();
+        let (Some(&level @ b'1'..=b'6'), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) =
+            (bytes.get(start + 2), bytes.get(start + 3))
+        else {
+            continue;
+        };
+        let Some(open_end) = lower[start..].find('>') else {
+            break;
+        };
+        let content_start = start + open_end + 1;
+        let close_tag = format!("</h{}", char::from(level));
+        let Some(content_len) = lower[content_start..].find(&close_tag) else {
+            break;
+        };
+        texts.push(html_text(&html[content_start..content_start + content_len]));
+        cursor = content_start + content_len;
+    }
+    texts
+}
+
+fn html_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    let entities = [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+    ];
+    entities
+        .iter()
+        .fold(text, |text, (entity, plain)| text.replace(entity, plain))
+        .trim()
+        .to_owned()
 }
 
 fn collect_suppressions(
@@ -444,6 +567,13 @@ mod tests {
     }
 
     #[test]
+    fn raw_html_headings_get_slugs_in_document_order() {
+        let source = "# Install\n\n<h2 align=\"center\">\n  <img src=\"x.png\"> Install &amp; Run\n</h2>\n\n\
+                      <H3 id=\"x\">Install</H3>\n\n<hr>\n<header>Not a heading</header>\n";
+        assert_eq!(slugs(source), ["install", "install--run", "install-1"]);
+    }
+
+    #[test]
     fn heading_text_excludes_image_alt_and_html() {
         let doc = parse("## ![logo](logo.png) Setup <a id=\"setup-anchor\"></a>\n");
         assert_eq!(doc.headings[0].text, " Setup ");
@@ -474,6 +604,20 @@ mod tests {
         );
         assert_eq!(dest_text(source, &doc.links[2]), Some("./r.md"));
         assert_eq!(doc.links[2].span.start.line, 3);
+    }
+
+    #[test]
+    fn records_only_definitions_that_a_link_uses() {
+        let source = "[Foo  Bar][] and ![logo][LOGO]\n\n[foo bar]: used.md\n[logo]: logo.png\n\
+                      [Note]: Something\n";
+        let doc = parse(source);
+        assert_eq!(
+            dests(&doc),
+            [
+                (LinkKind::Definition, "used.md"),
+                (LinkKind::Definition, "logo.png")
+            ]
+        );
     }
 
     #[test]

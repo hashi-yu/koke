@@ -35,6 +35,9 @@ fn check_link(
     let base_dir = doc.path.parent();
     let target = RepoPath::join_relative(base_dir.as_ref(), &decoded)?;
 
+    if target == doc.path {
+        return missing_anchor(doc, link, doc, dest.anchor()?);
+    }
     if snapshot.live_files.contains(&target) {
         let target_doc = snapshot.documents.get(&target)?;
         return missing_anchor(doc, link, target_doc, dest.anchor()?);
@@ -364,7 +367,7 @@ mod tests {
     #[test]
     fn missing_targets_are_reported_with_resolved_paths() {
         let doc =
-            "[a](missing.md) [b](../other/gone.md?x=1#top) ![c](img/x.png)\n\n[d]: ./ref.md\n";
+            "[a](missing.md) [b](../other/gone.md?x=1#top) ![c](img/x.png) [d]\n\n[d]: ./ref.md\n";
         let diagnostics = check_file("docs/page.md", doc, &[], &[]);
         assert_eq!(
             evidence(&diagnostics),
@@ -484,6 +487,21 @@ mod tests {
         assert_eq!(
             diagnostics[0].message,
             "heading `#instalation` does not exist in `docs/guide.md`; did you mean `#installation`?"
+        );
+    }
+
+    #[test]
+    fn links_to_the_document_itself_use_the_given_document() {
+        let snapshot = snapshot_with(&[("docs/a.md", "# Old heading\n")], &[]);
+        let source = "# New heading\n\n[x](a.md#new-heading) [y](../docs/a.md#old-heading)\n";
+        let edited = crate::markdown::parse_markdown(path("docs/a.md"), source);
+        assert_eq!(
+            evidence(&check(&edited, &snapshot)),
+            [&Evidence::HeadingMissing {
+                target_file: path("docs/a.md"),
+                anchor: "old-heading".to_owned(),
+                suggestion: Some("new-heading".to_owned()),
+            }]
         );
     }
 
