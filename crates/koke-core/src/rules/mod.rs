@@ -1,6 +1,7 @@
 //! Rule dispatch, suppression filtering, and report assembly.
 
 pub mod broken_link;
+pub mod stale_command;
 pub mod stale_path;
 
 use crate::config::Config;
@@ -31,8 +32,11 @@ pub fn analyze_document(
         match rule {
             RuleId::BrokenLink => diagnostics.extend(broken_link::check(doc, snapshot)),
             RuleId::StalePath => diagnostics.extend(stale_path::check(doc, snapshot, config)),
-            // Implemented in later milestones.
-            RuleId::StaleCommand | RuleId::StaleEnv => {}
+            RuleId::StaleCommand => {
+                diagnostics.extend(stale_command::check(doc, snapshot, config));
+            }
+            // Implemented in a later milestone.
+            RuleId::StaleEnv => {}
         }
     }
     diagnostics.retain(|diagnostic| {
