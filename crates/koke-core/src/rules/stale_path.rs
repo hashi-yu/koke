@@ -58,7 +58,7 @@ fn check_code(
 
     let (message, evidence, fix) = match fate {
         PathHistory::Renamed { to, commit } => {
-            // A span with surrounding spaces keeps them only if the edit leaves them alone.
+            // The content span covers any surrounding spaces, so only an unpadded token is fixed.
             let fix = code
                 .content_span
                 .filter(|_| text.len() == code.text.len())
