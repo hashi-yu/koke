@@ -84,7 +84,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::parse_config;
-    use crate::git::{GitPathHistory, PathHistory};
+    use crate::git::{EnvKeyHistory, GitPathHistory, PathHistory};
     use crate::manifest::ManifestIndex;
     use crate::markdown::parse_markdown;
     use crate::types::RepoPath;
@@ -121,6 +121,7 @@ pub(crate) mod tests {
             manifests,
             history_state: HistoryState::Complete,
             git_paths,
+            git_env_keys: EnvKeyHistory::default(),
         }
     }
 
