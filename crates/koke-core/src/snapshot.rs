@@ -10,10 +10,11 @@ use ignore::WalkBuilder;
 use crate::LoadError;
 use crate::config::Config;
 use crate::git::{GitPathHistory, load_git_history};
+use crate::manifest::ManifestIndex;
 use crate::markdown::{ParsedDocument, parse_markdown};
 use crate::types::{HistoryState, RepoPath};
 
-/// Live files, parsed Markdown, and Git history, loaded once before analysis.
+/// Live files, parsed Markdown, manifests, and Git history, loaded once before analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositorySnapshot {
     /// Every non-ignored file and symlink.
@@ -22,11 +23,13 @@ pub struct RepositorySnapshot {
     pub live_dirs: BTreeSet<RepoPath>,
     /// Parsed `.md` and `.markdown` files that are valid UTF-8.
     pub documents: BTreeMap<RepoPath, ParsedDocument>,
+    pub manifests: ManifestIndex,
     pub history_state: HistoryState,
     pub git_paths: GitPathHistory,
 }
 
-/// Walks `root` (honoring `.gitignore`, skipping `.git`), parses Markdown, and reads Git history.
+/// Walks `root` (honoring `.gitignore`, skipping `.git`), parses Markdown and manifests, and reads
+/// Git history.
 ///
 /// # Errors
 ///
@@ -76,11 +79,20 @@ pub fn load_snapshot(root: &Path, _config: &Config) -> Result<RepositorySnapshot
         live_files.insert(path);
     }
 
+    // An unreadable manifest is indexed as incomplete or absent, so rules skip it.
+    let manifest_sources = ManifestIndex::source_files(&live_files)
+        .filter_map(|path| {
+            let source = fs::read_to_string(root.join(path.as_str())).ok()?;
+            Some((path.clone(), source))
+        })
+        .collect();
+    let manifests = ManifestIndex::build(&live_files, &manifest_sources);
     let (history_state, git_paths) = load_git_history(root, &live_files)?;
     Ok(RepositorySnapshot {
         live_files,
         live_dirs,
         documents,
+        manifests,
         history_state,
         git_paths,
     })
@@ -164,6 +176,30 @@ mod tests {
                 "docs/guide.MARKDOWN"
             ]
         );
+        assert_eq!(snapshot.manifests, ManifestIndex::default());
+    }
+
+    #[test]
+    fn indexes_root_manifests() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write(root, "package.json", br#"{"scripts": {"build": "tsc"}}"#);
+        write(root, "Makefile", b"test:\n\tcargo test\n");
+        write(root, "justfile", b"\xff not utf-8:\n");
+        write(root, "Cargo.toml", b"[workspace]\nmembers = [\"cli\"]\n");
+        write(root, "cli/Cargo.toml", b"[package]\nname = \"app\"\n");
+        write(root, "cli/src/main.rs", b"fn main() {}\n");
+
+        let manifests = load_snapshot(root, &Config::default()).unwrap().manifests;
+
+        let scripts = manifests.package_json.unwrap().scripts;
+        assert_eq!(scripts.into_iter().collect::<Vec<_>>(), ["build"]);
+        let makefile = manifests.makefile.unwrap();
+        assert_eq!(makefile.targets.into_iter().collect::<Vec<_>>(), ["test"]);
+        assert!(!manifests.justfile.unwrap().is_complete);
+        let cargo = manifests.cargo_toml.unwrap();
+        assert_eq!(cargo.bins.into_iter().collect::<Vec<_>>(), ["app"]);
+        assert!(cargo.is_complete);
     }
 
     #[test]
