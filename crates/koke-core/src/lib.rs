@@ -3,6 +3,9 @@
 //! Designed to stay decoupled from CLI/LSP transport so both `koke-cli` and
 //! future `koke-lsp` share the exact same indexing, rules, and diagnostics.
 
+pub mod config;
+pub mod types;
+
 /// Returns the crate version.
 #[must_use]
 pub const fn version() -> &'static str {
