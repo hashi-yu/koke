@@ -388,9 +388,13 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A name that is spelled out, not a placeholder, variable, glob, or quoted string.
+/// A name that is spelled out, not a placeholder, variable, glob, or quoted string. Upper-case
+/// names such as `RECIPE` are placeholders by convention.
 fn is_literal_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains(NON_NAME_CHARS) && !name.contains("...")
+    !name.is_empty()
+        && !name.contains(NON_NAME_CHARS)
+        && !name.contains("...")
+        && name.chars().any(|c| c.is_ascii_lowercase())
 }
 
 fn check_invocation(
