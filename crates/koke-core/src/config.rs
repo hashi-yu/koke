@@ -24,9 +24,9 @@ use crate::types::{RepoPath, RuleId};
 /// The file `load_config` looks for in the repository root.
 pub const CONFIG_FILE: &str = "koke.toml";
 
-/// Documents that `stale-path` skips unless `[stale-path].exclude` says otherwise. Changelogs
-/// name removed files on purpose.
-pub const DEFAULT_STALE_PATH_EXCLUDE: [&str; 4] = [
+/// Documents that `stale-path` and `stale-command` skip unless their `exclude` list says
+/// otherwise. Changelogs name removed files and commands on purpose.
+pub const DEFAULT_RULE_EXCLUDE: [&str; 4] = [
     "CHANGELOG.md",
     "CHANGES.md",
     "HISTORY.md",
@@ -39,6 +39,7 @@ pub struct Config {
     enabled_rules: BTreeSet<RuleId>,
     exclude: PathGlobs,
     stale_path_exclude: PathGlobs,
+    stale_command_exclude: PathGlobs,
 }
 
 impl Config {
@@ -60,6 +61,12 @@ impl Config {
     pub fn is_stale_path_excluded(&self, path: &RepoPath) -> bool {
         self.stale_path_exclude.matches(path)
     }
+
+    /// Returns whether `stale-command` skips the Markdown file at `path`.
+    #[must_use]
+    pub fn is_stale_command_excluded(&self, path: &RepoPath) -> bool {
+        self.stale_command_exclude.matches(path)
+    }
 }
 
 impl Default for Config {
@@ -67,8 +74,8 @@ impl Default for Config {
         Self {
             enabled_rules: RuleId::ALL.into_iter().collect(),
             exclude: PathGlobs::default(),
-            stale_path_exclude: PathGlobs::new(&DEFAULT_STALE_PATH_EXCLUDE)
-                .expect("default patterns are valid globs"),
+            stale_path_exclude: PathGlobs::rule_default(),
+            stale_command_exclude: PathGlobs::rule_default(),
         }
     }
 }
@@ -96,17 +103,14 @@ pub enum ConfigError {
 /// contains an invalid glob pattern.
 pub fn parse_config(source: &str) -> Result<Config, ConfigError> {
     let raw: RawConfig = toml::from_str(source)?;
-    let stale_path_exclude = match raw.stale_path.exclude {
-        Some(patterns) => PathGlobs::new(&patterns)?,
-        None => PathGlobs::new(&DEFAULT_STALE_PATH_EXCLUDE)?,
-    };
     Ok(Config {
         enabled_rules: RuleId::ALL
             .into_iter()
             .filter(|rule| raw.rules.get(rule).copied().unwrap_or(true))
             .collect(),
         exclude: PathGlobs::new(&raw.exclude)?,
-        stale_path_exclude,
+        stale_path_exclude: raw.stale_path.exclude()?,
+        stale_command_exclude: raw.stale_command.exclude()?,
     })
 }
 
@@ -137,14 +141,26 @@ struct RawConfig {
     #[serde(default)]
     rules: BTreeMap<RuleId, bool>,
     #[serde(default, rename = "stale-path")]
-    stale_path: RawStalePath,
+    stale_path: RawRuleSection,
+    #[serde(default, rename = "stale-command")]
+    stale_command: RawRuleSection,
 }
 
+/// A rule's own table, such as `[stale-path]`.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawStalePath {
-    /// `None` keeps the defaults; an explicit `[]` excludes nothing.
+struct RawRuleSection {
+    /// `None` keeps [`DEFAULT_RULE_EXCLUDE`]; an explicit `[]` excludes nothing.
     exclude: Option<Vec<String>>,
+}
+
+impl RawRuleSection {
+    fn exclude(&self) -> Result<PathGlobs, ConfigError> {
+        match &self.exclude {
+            Some(patterns) => PathGlobs::new(patterns),
+            None => Ok(PathGlobs::rule_default()),
+        }
+    }
 }
 
 /// Compiled `exclude` patterns, with the semantics described in the module docs.
@@ -188,6 +204,10 @@ impl PathGlobs {
         Ok(Self(set))
     }
 
+    fn rule_default() -> Self {
+        Self::new(&DEFAULT_RULE_EXCLUDE).expect("default patterns are valid globs")
+    }
+
     fn matches(&self, path: &RepoPath) -> bool {
         self.0.is_match(path.as_str())
     }
@@ -217,6 +237,13 @@ mod tests {
             .collect()
     }
 
+    fn stale_command_excluded(config: &Config, paths: &[&str]) -> Vec<bool> {
+        paths
+            .iter()
+            .map(|p| config.is_stale_command_excluded(&path(p)))
+            .collect()
+    }
+
     #[test]
     fn empty_file_matches_defaults() {
         for config in [parse_config("").unwrap(), Config::default()] {
@@ -240,6 +267,10 @@ mod tests {
                     ]
                 ),
                 [true, true, true, true, true, true, false, false]
+            );
+            assert_eq!(
+                stale_command_excluded(&config, &["CHANGELOG.md", "pkg/HISTORY.md", "README.md"]),
+                [true, true, false]
             );
         }
     }
@@ -298,6 +329,32 @@ mod tests {
     fn empty_stale_path_exclude_overrides_defaults() {
         let config = parse_config("[stale-path]\nexclude = []\n").unwrap();
         assert_eq!(stale_path_excluded(&config, &["CHANGELOG.md"]), [false]);
+        assert_eq!(stale_command_excluded(&config, &["CHANGELOG.md"]), [true]);
+    }
+
+    #[test]
+    fn stale_command_exclude_is_independent_of_stale_path() {
+        let config =
+            parse_config("[stale-command]\nexclude = [\"docs/upstream\", \"/NOTES.md\"]\n")
+                .unwrap();
+        assert_eq!(
+            stale_command_excluded(
+                &config,
+                &[
+                    "docs/upstream/build.md",
+                    "NOTES.md",
+                    "docs/NOTES.md",
+                    "CHANGELOG.md"
+                ]
+            ),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            stale_path_excluded(&config, &["docs/upstream/build.md", "CHANGELOG.md"]),
+            [false, true]
+        );
+        let config = parse_config("[stale-command]\nexclude = []\n").unwrap();
+        assert_eq!(stale_command_excluded(&config, &["CHANGELOG.md"]), [false]);
     }
 
     #[test]
@@ -307,7 +364,8 @@ mod tests {
             "[rules]\nbroken-links = false\n",
             "[rules]\nbroken-link = \"no\"\n",
             "[stale-path]\nexcludes = []\n",
-            "[stale-command]\nexclude = []\n",
+            "[stale-command]\nexclude = \"docs\"\n",
+            "[stale-env]\nexclude = []\n",
             "exclude = \"docs\"\n",
             "not toml",
         ] {
