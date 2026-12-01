@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use koke_core::config::Config;
+use koke_core::config::load_config;
 use koke_core::rules::analyze_repository;
 use koke_core::snapshot::load_snapshot;
 use koke_core::types::{CheckReport, Diagnostic, Evidence, ReportWarning};
@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check Markdown files for broken links and heading anchors.
+    /// Check Markdown files for broken links, heading anchors, and stale file paths.
     ///
     /// Exits 0 when no problems are found, 1 when problems are found, and 2 on errors.
     Check {
@@ -31,6 +31,9 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
+        /// Configuration file. Defaults to `koke.toml` in PATH when it exists.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
     },
 }
 
@@ -41,8 +44,12 @@ enum Format {
 }
 
 fn main() -> ExitCode {
-    let Command::Check { path, format } = Cli::parse().command;
-    match check(&path, format) {
+    let Command::Check {
+        path,
+        format,
+        config,
+    } = Cli::parse().command;
+    match check(&path, format, config.as_deref()) {
         Ok(report) if report.diagnostics.is_empty() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(1),
         Err(error) => {
@@ -52,8 +59,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(root: &Path, format: Format) -> Result<CheckReport, Box<dyn Error>> {
-    let config = Config::default();
+fn check(
+    root: &Path,
+    format: Format,
+    config: Option<&Path>,
+) -> Result<CheckReport, Box<dyn Error>> {
+    let config = load_config(root, config)?;
     let snapshot = load_snapshot(root, &config)?;
     let report = analyze_repository(&snapshot, &config);
     let mut stdout = io::stdout().lock();

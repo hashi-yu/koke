@@ -378,6 +378,283 @@ fn gitignored_markdown_is_not_checked() {
 }
 
 #[test]
+fn stale_path_reports_renamed_file_with_fix() {
+    let repo = Fixture::repo();
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write(
+        "docs/guide.md",
+        "# Guide\n\nStart in `src/old.rs:3` and `../src/old.rs#L1`.\n",
+    );
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/main.rs"]);
+    let rename_commit = repo.commit("rename");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["rule"], "stale-path");
+    assert_eq!(diagnostic["file"], "docs/guide.md");
+    assert_eq!(
+        diagnostic["span"]["start"],
+        json!({"line": 3, "column": 10})
+    );
+    assert_eq!(
+        diagnostic["evidence"],
+        json!({
+            "kind": "path_renamed",
+            "old_path": "src/old.rs",
+            "new_path": "src/main.rs",
+            "commit": rename_commit,
+        })
+    );
+    assert_eq!(diagnostic["fix"]["replacement"], "src/main.rs:3");
+    assert_eq!(diagnostics[1]["fix"]["replacement"], "../src/main.rs#L1");
+
+    let output = koke(repo.root(), &[]);
+    let root = repo.root().display();
+    assert!(stdout(&output).starts_with(&format!(
+        "{root}/docs/guide.md:3:10 [stale-path] path `src/old.rs` was renamed to \
+         `src/main.rs`\n  = renamed in {}; fix: replace with `src/main.rs:3`\n",
+        &rename_commit[..7]
+    )));
+}
+
+#[test]
+fn stale_path_follows_multi_hop_renames_and_reports_deletions() {
+    let repo = Fixture::repo();
+    repo.write("notes/a.txt", "a\n");
+    repo.write("scripts/setup.sh", "echo\n");
+    repo.write(
+        "README.md",
+        "See `notes/a.txt` and run `scripts/setup.sh`.\n",
+    );
+    repo.commit("initial");
+    repo.git(&["mv", "notes/a.txt", "notes/b.txt"]);
+    let first_rename = repo.commit("a to b");
+    fs::create_dir(repo.root().join("docs")).unwrap();
+    repo.git(&["mv", "notes/b.txt", "docs/notes.txt"]);
+    repo.git(&["rm", "--quiet", "scripts/setup.sh"]);
+    let delete_commit = repo.commit("b to notes, drop setup");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({
+                "kind": "path_renamed",
+                "old_path": "notes/a.txt",
+                "new_path": "docs/notes.txt",
+                "commit": first_rename,
+            }),
+            &json!({"kind": "path_deleted", "path": "scripts/setup.sh", "commit": delete_commit}),
+        ]
+    );
+    assert_eq!(
+        report["diagnostics"][0]["fix"]["replacement"],
+        "docs/notes.txt"
+    );
+    assert_eq!(report["diagnostics"][1]["fix"], Value::Null);
+}
+
+#[test]
+fn stale_path_ignores_placeholders_and_ambiguous_names() {
+    let repo = Fixture::repo();
+    repo.write("main.rs", "fn main() {}\n");
+    repo.write("src/lib.rs", "\n");
+    repo.write("build", "#!/bin/sh\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "main.rs", "src/lib.rs", "build"]);
+    // Different contents, so Git records deletions rather than renames.
+    repo.write("crates/app/src/main.rs", "fn main() { app::run() }\n");
+    repo.write("crates/app/src/lib.rs", "pub fn run() {}\n");
+    repo.write(
+        "README.md",
+        "Put code in `path/to/file.ts`, `src/<name>.rs`, or `main.rs`; see `src/lib.rs`.\n\
+         Run `build` or `cargo run --bin main.rs`.\n\n```sh\ncat src/lib.rs\n```\n\n\
+         Root-anchored spellings are unambiguous: `/main.rs` `/src/lib.rs` `/build`.\n",
+    );
+    repo.commit("move into a workspace");
+
+    // History records every deletion; only the root-anchored spellings are reported.
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    let deleted: Vec<&Value> = evidence(&report)
+        .into_iter()
+        .map(|evidence| &evidence["path"])
+        .collect();
+    assert_eq!(deleted, ["main.rs", "src/lib.rs", "build"]);
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["span"]["start"]["line"] == 8)
+    );
+}
+
+#[test]
+fn stale_path_ignores_paths_that_are_now_gitignored() {
+    let repo = Fixture::repo();
+    repo.write("dist/app.js", "built\n");
+    repo.write(".env", "KEY=1\n");
+    repo.commit("track build output");
+    repo.git(&["rm", "--quiet", "--cached", "dist/app.js", ".env"]);
+    repo.write(".gitignore", "dist/\n.env\n");
+    repo.write(
+        "README.md",
+        "The build writes `dist/app.js`. Put secrets in `.env`; [env](.env).\n",
+    );
+    repo.commit("stop tracking build output");
+    fs::remove_dir_all(repo.root().join("dist")).unwrap();
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": ".env"})]
+    );
+}
+
+/// `git check-ignore` refuses paths beyond a symlink or inside a submodule; neither may fail the
+/// check.
+#[cfg(unix)]
+#[test]
+fn history_below_a_symlink_or_submodule_is_not_an_error() {
+    let library = Fixture::repo();
+    library.write("lib.txt", "library\n");
+    library.commit("library");
+
+    let repo = Fixture::repo();
+    repo.write("lib/a.txt", "a\n");
+    repo.write("real/b.txt", "b\n");
+    repo.write("vendor/v.txt", "v\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "-r", "lib", "vendor"]);
+    std::os::unix::fs::symlink("real", repo.root().join("lib")).unwrap();
+    let url = format!("file://{}", library.root().display());
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "--quiet",
+        &url,
+        "vendor",
+    ]);
+    repo.write("README.md", "`/lib/a.txt` `/vendor/v.txt`\n");
+    let delete_commit = repo.commit("replace with a symlink and a submodule");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "path_deleted", "path": "vendor/v.txt", "commit": delete_commit})]
+    );
+}
+
+#[test]
+fn stale_path_skips_changelogs_unless_configured() {
+    let repo = Fixture::repo();
+    repo.write("scripts/old.sh", "\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "scripts/old.sh"]);
+    repo.write("CHANGELOG.md", "- Removed `scripts/old.sh`.\n");
+    repo.commit("drop old.sh");
+
+    let (code, _) = json_report(repo.root());
+    assert_eq!(code, 0);
+
+    repo.write("koke.toml", "[stale-path]\nexclude = []\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(report["diagnostics"][0]["rule"], "stale-path");
+}
+
+#[test]
+fn stale_path_is_silent_in_a_shallow_clone() {
+    let origin = Fixture::repo();
+    origin.write("src/old.rs", "\n");
+    origin.commit("add old");
+    origin.git(&["mv", "src/old.rs", "src/new.rs"]);
+    origin.commit("rename");
+    origin.write("README.md", "Edit `src/old.rs`.\n");
+    origin.commit("mention old path");
+    let clone = origin.shallow_clone();
+    let root = clone.root().join("clone");
+
+    let (code, report) = json_report(&root);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["history_state"], "shallow");
+    let message = report["warnings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("file paths in inline code"), "{message}");
+    assert_eq!(json_report(origin.root()).0, 1);
+}
+
+#[test]
+fn koke_toml_in_root_is_discovered() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[a](missing.md)\n");
+    repo.write("docs/archive/old.md", "[b](gone.md)\n");
+    repo.write("koke.toml", "exclude = [\"docs/archive\"]\n");
+    repo.commit("initial");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(report["checked_files"], 1);
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": "missing.md"})]
+    );
+
+    repo.write("koke.toml", "[rules]\nbroken-link = false\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["checked_files"], 2);
+}
+
+#[test]
+fn explicit_config_replaces_discovered_file() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[a](missing.md)\n");
+    repo.write("koke.toml", "[rules]\nbroken-link = false\n");
+    let other = Fixture::plain();
+    other.write("strict.toml", "[rules]\nbroken-link = true\n");
+
+    let config = other.root().join("strict.toml");
+    let output = koke(repo.root(), &["--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stdout(&output).contains("[broken-link] link target `missing.md` does not exist"));
+}
+
+#[test]
+fn invalid_or_missing_config_exits_two() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "# Project\n");
+    repo.write("koke.toml", "[rules]\nbroken-links = false\n");
+
+    let output = koke(repo.root(), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let message = stderr(&output);
+    assert!(
+        message.starts_with("koke: error: invalid config "),
+        "{message}"
+    );
+    assert!(
+        message.contains("unknown variant `broken-links`"),
+        "{message}"
+    );
+    assert_eq!(stdout(&output), "");
+
+    let missing = repo.root().join("missing.toml");
+    let output = koke(repo.root(), &["--config", missing.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("koke: error: cannot read"));
+}
+
+#[test]
 fn errors_exit_two() {
     let dir = Fixture::plain();
     let missing = dir.root().join("missing");

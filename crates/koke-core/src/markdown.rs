@@ -1,5 +1,5 @@
-//! Markdown parsing into the facts rules check: headings, link destinations, HTML anchors, and
-//! suppression comments, each with exact source spans.
+//! Markdown parsing into the facts rules check: headings, link destinations, inline code spans,
+//! HTML anchors, and suppression comments, each with exact source spans.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -23,6 +23,8 @@ pub struct ParsedDocument {
     pub headings: Vec<Heading>,
     /// Link destinations in source order.
     pub links: Vec<LinkRef>,
+    /// Inline code spans in source order. Fenced and indented code blocks are not included.
+    pub inline_codes: Vec<InlineCode>,
     /// `id` and `name` attribute values found in raw HTML.
     pub explicit_anchors: BTreeSet<String>,
     pub suppressions: Vec<Suppression>,
@@ -63,6 +65,19 @@ pub struct LinkRef {
     pub dest_span: Option<SourceSpan>,
 }
 
+/// An inline code span such as `` `src/lib.rs` ``.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineCode {
+    /// Contents as rendered: line endings become spaces, and one space is stripped from each
+    /// side when both sides have one.
+    pub text: String,
+    /// The whole span, backticks included.
+    pub span: SourceSpan,
+    /// The source bytes between the backticks that spell `text` exactly, so an edit can replace
+    /// the contents without touching the backticks. `None` when normalization changed the text.
+    pub content_span: Option<SourceSpan>,
+}
+
 /// A `<!-- koke-ignore-next-line [rule-id ...] -->` comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suppression {
@@ -95,6 +110,7 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
         path,
         headings: Vec::new(),
         links: Vec::new(),
+        inline_codes: Vec::new(),
         explicit_anchors: BTreeSet::new(),
         suppressions: Vec::new(),
     };
@@ -155,11 +171,11 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
                     });
                 }
             }
-            Event::Text(text) | Event::Code(text) => {
-                let inside_image = open_links.iter().any(OpenLink::is_image);
-                if let (Some(heading), false) = (heading_text.as_mut(), inside_image) {
-                    heading.push_str(&text);
-                }
+            Event::Text(text) => push_heading_text(heading_text.as_mut(), &open_links, &text),
+            Event::Code(text) => {
+                push_heading_text(heading_text.as_mut(), &open_links, &text);
+                doc.inline_codes
+                    .push(inline_code(source, &index, range, text.into_string()));
             }
             Event::Start(Tag::HtmlBlock) => {
                 let html = &source[range.clone()];
@@ -188,6 +204,15 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
     );
     doc.links.sort_by_key(|link| link.span.byte_start);
     doc
+}
+
+/// Appends rendered text to the open heading, skipping image alt text, which GitHub drops.
+fn push_heading_text(heading: Option<&mut String>, open_links: &[OpenLink], text: &str) {
+    if let Some(heading) = heading
+        && !open_links.iter().any(OpenLink::is_image)
+    {
+        heading.push_str(text);
+    }
 }
 
 /// The normalized label a reference-style link uses, if it is one.
@@ -319,6 +344,34 @@ fn literal_destination(source: &str, search: Range<usize>, dest: &str) -> Option
         start..end
     };
     (source.get(range.clone()) == Some(dest)).then_some(range)
+}
+
+/// Records the code span at `range`, rendered as `text`.
+fn inline_code(
+    source: &str,
+    index: &LineIndex<'_>,
+    range: Range<usize>,
+    text: String,
+) -> InlineCode {
+    InlineCode {
+        content_span: code_content(source, range.clone(), &text).map(|content| index.span(content)),
+        text,
+        span: index.span(range),
+    }
+}
+
+/// Returns the byte range between the backtick runs of the code span at `range` when the source
+/// spells `text` there exactly, after stripping one space from each side.
+fn code_content(source: &str, range: Range<usize>, text: &str) -> Option<Range<usize>> {
+    let raw = &source[range.clone()];
+    let fence = raw.len() - raw.trim_start_matches('`').len();
+    let inner = range.start + fence..range.end.checked_sub(fence)?;
+    let content = source.get(inner.clone())?;
+    if content == text {
+        return Some(inner);
+    }
+    let stripped = content.strip_prefix(' ')?.strip_suffix(' ')?;
+    (stripped == text).then_some(inner.start + 1..inner.end - 1)
 }
 
 /// Records `id="..."` and `name="..."` attribute values. Matching is deliberately loose: a
@@ -679,6 +732,76 @@ mod tests {
                 column: 14
             }
         );
+    }
+
+    fn code_texts<'a>(source: &'a str, doc: &ParsedDocument) -> Vec<(&'a str, Option<&'a str>)> {
+        doc.inline_codes
+            .iter()
+            .map(|code| {
+                let span = &source[code.span.byte_start..code.span.byte_end];
+                let content = code
+                    .content_span
+                    .map(|span| &source[span.byte_start..span.byte_end]);
+                (span, content)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn records_inline_code_spans_with_exact_content() {
+        let source = "Run `src/lib.rs:42` or ``a`b`` or `` `tick` `` or ` padded `.\n\n\
+                      # Heading `docs/x.md`\n\n[`link.md`](link.md)\n";
+        let doc = parse(source);
+        let texts: Vec<_> = doc.inline_codes.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/lib.rs:42",
+                "a`b",
+                "`tick`",
+                "padded",
+                "docs/x.md",
+                "link.md"
+            ]
+        );
+        assert_eq!(
+            code_texts(source, &doc),
+            [
+                ("`src/lib.rs:42`", Some("src/lib.rs:42")),
+                ("``a`b``", Some("a`b")),
+                ("`` `tick` ``", Some("`tick`")),
+                ("` padded `", Some("padded")),
+                ("`docs/x.md`", Some("docs/x.md")),
+                ("`link.md`", Some("link.md")),
+            ]
+        );
+        assert_eq!(
+            doc.inline_codes[0].span.start,
+            LineCol { line: 1, column: 5 }
+        );
+        assert_eq!(doc.headings[0].text, "Heading docs/x.md");
+    }
+
+    #[test]
+    fn inline_code_content_span_is_none_when_normalized() {
+        let source = "`multi\nline` and\n\n| a |\n|---|\n| `x\\|y` |\n\n`  two  `\n";
+        let doc = parse(source);
+        let texts: Vec<_> = doc.inline_codes.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["multi line", "x|y", " two "]);
+        assert_eq!(
+            code_texts(source, &doc),
+            [
+                ("`multi\nline`", None),
+                ("`x\\|y`", None),
+                ("`  two  `", Some(" two ")),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_blocks_are_not_inline_code() {
+        let source = "```\n`fenced.md`\n```\n\n    `indented.md`\n\n<div>`html.md`</div>\n";
+        assert_eq!(parse(source).inline_codes, []);
     }
 
     #[test]

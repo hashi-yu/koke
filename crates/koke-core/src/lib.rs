@@ -22,6 +22,11 @@ pub enum LoadError {
     Walk(#[from] ignore::Error),
     #[error("`git {command}` failed: {detail}")]
     Git { command: String, detail: String },
+    #[error("invalid config {}: {source}", path.display())]
+    Config {
+        path: PathBuf,
+        source: config::ConfigError,
+    },
 }
 
 /// Returns the crate version.

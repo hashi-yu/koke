@@ -1,14 +1,16 @@
 //! Rule dispatch, suppression filtering, and report assembly.
 
 pub mod broken_link;
+pub mod stale_path;
 
 use crate::config::Config;
 use crate::markdown::ParsedDocument;
 use crate::snapshot::RepositorySnapshot;
 use crate::types::{CheckReport, Diagnostic, HistoryState, ReportWarning, RuleId};
 
-const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so links to paths renamed or \
-    deleted before the clone depth are reported without rename or deletion evidence. Fetch full \
+const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so paths renamed or deleted \
+    before the clone depth have no rename or deletion evidence: links to them are reported \
+    without it, and file paths in inline code that name them are not reported. Fetch full \
     history (for example `fetch-depth: 0` in actions/checkout) for complete results.";
 
 /// Runs every enabled rule on `doc` and drops suppressed diagnostics.
@@ -22,11 +24,15 @@ pub fn analyze_document(
     config: &Config,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    for &rule in &config.enabled_rules {
+    for rule in RuleId::ALL
+        .into_iter()
+        .filter(|&rule| config.is_enabled(rule))
+    {
         match rule {
             RuleId::BrokenLink => diagnostics.extend(broken_link::check(doc, snapshot)),
+            RuleId::StalePath => diagnostics.extend(stale_path::check(doc, snapshot, config)),
             // Implemented in later milestones.
-            RuleId::StalePath | RuleId::StaleCommand | RuleId::StaleEnv => {}
+            RuleId::StaleCommand | RuleId::StaleEnv => {}
         }
     }
     diagnostics.retain(|diagnostic| {
@@ -38,15 +44,19 @@ pub fn analyze_document(
     diagnostics
 }
 
-/// Checks every Markdown document in `snapshot`.
+/// Checks every Markdown document in `snapshot` that `config` does not exclude.
 ///
 /// Diagnostics are sorted by file, byte offset, then rule.
 #[must_use]
 pub fn analyze_repository(snapshot: &RepositorySnapshot, config: &Config) -> CheckReport {
     // `documents` iterates in path order, so per-document sorting yields a global order.
-    let diagnostics = snapshot
+    let checked: Vec<&ParsedDocument> = snapshot
         .documents
         .values()
+        .filter(|doc| !config.is_document_excluded(&doc.path))
+        .collect();
+    let diagnostics = checked
+        .iter()
         .flat_map(|doc| analyze_document(doc, snapshot, config))
         .collect();
     let warnings = (snapshot.history_state == HistoryState::Shallow)
@@ -57,7 +67,7 @@ pub fn analyze_repository(snapshot: &RepositorySnapshot, config: &Config) -> Che
         .collect();
     CheckReport {
         history_state: snapshot.history_state,
-        checked_files: snapshot.documents.len(),
+        checked_files: checked.len(),
         warnings,
         diagnostics,
     }
@@ -69,6 +79,7 @@ pub(crate) mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::config::parse_config;
     use crate::git::{GitPathHistory, PathHistory};
     use crate::markdown::parse_markdown;
     use crate::types::RepoPath;
@@ -135,10 +146,33 @@ pub(crate) mod tests {
     fn disabled_rules_do_not_run() {
         let snapshot = snapshot_with(&[("README.md", "[a](missing.md)\n")], &[]);
         let doc = &snapshot.documents[&path("README.md")];
-        let config = Config {
-            enabled_rules: BTreeSet::new(),
-        };
+        let config = parse_config("[rules]\nbroken-link = false\n").unwrap();
         assert_eq!(analyze_document(doc, &snapshot, &config), []);
+    }
+
+    #[test]
+    fn excluded_documents_are_not_checked_but_stay_link_targets() {
+        let snapshot = snapshot_with(
+            &[
+                (
+                    "README.md",
+                    "[ok](docs/archive/old.md#kept) [bad](docs/archive/old.md#nope)\n",
+                ),
+                ("docs/archive/old.md", "[x](missing.md)\n\n# Kept\n"),
+            ],
+            &[],
+        );
+        let config = parse_config("exclude = [\"docs/archive\"]\n").unwrap();
+        let report = analyze_repository(&snapshot, &config);
+        assert_eq!(report.checked_files, 1);
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>(),
+            ["heading `#nope` does not exist in `docs/archive/old.md`"]
+        );
     }
 
     #[test]

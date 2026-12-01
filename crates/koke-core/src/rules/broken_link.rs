@@ -121,7 +121,7 @@ fn has_scheme(raw: &str) -> bool {
 }
 
 /// Template placeholders such as `{name}`, `${VAR}`, `{{ page }}`, `<name>`, or `...`.
-fn is_placeholder(raw: &str) -> bool {
+pub(super) fn is_placeholder(raw: &str) -> bool {
     raw.contains(['{', '}', '<', '>']) || raw.split('/').any(|segment| segment == "...")
 }
 
@@ -258,7 +258,7 @@ fn anchor_exists(doc: &ParsedDocument, anchor: &str) -> bool {
 }
 
 /// GitHub line anchors such as `L10`, `L10-L20`, or `L3C5-L4C2`.
-fn is_line_anchor(anchor: &str) -> bool {
+pub(super) fn is_line_anchor(anchor: &str) -> bool {
     let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let mut parts = anchor.split('-');
     let parts_ok = parts.by_ref().take(2).all(|part| {
