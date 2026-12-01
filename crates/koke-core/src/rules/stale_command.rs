@@ -16,7 +16,8 @@
 //! A document is checked against a root manifest only when no manifest of the same kind sits
 //! between it and the root, so `packages/web/README.md` next to `packages/web/package.json` is
 //! not checked against the root `package.json`. A document that shows a manifest of that kind in
-//! a code block, such as a tutorial with an example justfile, is not checked against it either.
+//! a code block, such as a tutorial with an example justfile, is not checked against it either,
+//! and neither is Markdown in test data directories such as `fixtures/`.
 
 mod shell;
 
@@ -37,6 +38,10 @@ use shell::{Word, block_commands, inline_command, is_assignment};
 const NON_NAME_CHARS: [char; 17] = [
     '<', '>', '{', '}', '$', '*', '?', '[', ']', '\'', '"', '`', '(', ')', '\\', '=', '%',
 ];
+
+/// Directories of test data. Markdown there is input to a test, often a sample README of some
+/// other project, not documentation of this repository.
+const FIXTURE_DIRS: [&str; 3] = ["fixtures", "__fixtures__", "testdata"];
 
 /// Extensions of files that `bun run` executes directly.
 const BUN_FILE_EXTENSIONS: [&str; 9] = ["js", "ts", "jsx", "tsx", "mjs", "cjs", "mts", "cts", "sh"];
@@ -148,7 +153,11 @@ pub fn check(
     snapshot: &RepositorySnapshot,
     config: &Config,
 ) -> Vec<Diagnostic> {
-    if config.is_stale_command_excluded(&doc.path) {
+    let in_fixtures = doc
+        .path
+        .ancestors()
+        .any(|dir| FIXTURE_DIRS.contains(&dir.file_name()));
+    if in_fixtures || config.is_stale_command_excluded(&doc.path) {
         return Vec::new();
     }
     // A suppression comment cannot sit inside a fence, so one aimed at the opening fence line

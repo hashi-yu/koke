@@ -425,3 +425,25 @@ fn tutorials_that_show_their_own_manifest_are_not_checked() {
                      `npm run dev` `cargo run --bin demo`\n";
     assert_eq!(run(&files, unrelated).len(), 2);
 }
+
+#[test]
+fn fixture_documents_are_not_checked() {
+    let source = sh("npm run dev");
+    let config = Config::default();
+    for name in [
+        "tests/fixtures/readme.md",
+        "crates/parser/benches/fixtures/real/readme-style.md",
+        "src/__fixtures__/a.md",
+        "pkg/testdata/doc.md",
+    ] {
+        assert_eq!(
+            run_doc_with(name, &[PACKAGE], &source, &config),
+            [],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        run_doc_with("tests/README.md", &[PACKAGE], &source, &config).len(),
+        1
+    );
+}
