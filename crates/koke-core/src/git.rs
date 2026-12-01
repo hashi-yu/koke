@@ -181,6 +181,192 @@ pub fn load_git_history(
     Ok((state, history))
 }
 
+/// File names of the env templates whose history `stale-env` reads, such as `.env.example`.
+pub const ENV_TEMPLATE_NAMES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+/// The commit that removed an environment variable from an env template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedEnvKey {
+    /// The template's current path. `git log --follow` reads its history across renames.
+    pub env_file: RepoPath,
+    pub commit: String,
+}
+
+/// Environment variables that Git history shows were removed from an env template and that no
+/// live env template defines, even in a comment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvKeyHistory(BTreeMap<String, RemovedEnvKey>);
+
+impl EnvKeyHistory {
+    /// Returns where and when `key` was removed, if history records it.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&RemovedEnvKey> {
+        self.0.get(key)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<(String, RemovedEnvKey)> for EnvKeyHistory {
+    fn from_iter<I: IntoIterator<Item = (String, RemovedEnvKey)>>(entries: I) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+/// Whether `name` is specific enough to be an environment variable koke checks: upper-case
+/// ASCII letters, digits, and `_`, starting with a letter, at least three characters, and with
+/// at least one `_`. Single words such as `PORT` or `DEBUG` mean too many other things.
+#[must_use]
+pub fn is_env_key(name: &str) -> bool {
+    name.len() >= 3
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains('_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The key that one env template line defines: `KEY=value`, `export KEY=value`, or the same
+/// commented out with `#`, which is how templates list optional variables.
+fn env_line_key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix('#').map_or(line, str::trim_start);
+    let line = line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+        .map_or(line, str::trim_start);
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim_end();
+    is_env_key(key).then_some(key)
+}
+
+/// Every key that an env template defines, commented out or not.
+#[must_use]
+pub fn parse_env_keys(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(env_line_key)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parses `git log --follow --patch -U0 --no-color --format='COMMIT %H' -- <env_file>` output,
+/// newest commit first, into the keys each commit removed.
+///
+/// A key counts as removed when a commit deletes a line that defines it and adds none, so
+/// editing a value or commenting a key out is not a removal. Keys in `live_keys` are skipped,
+/// and the newest removal wins.
+#[must_use]
+pub fn parse_env_history_patch(
+    env_file: &RepoPath,
+    bytes: &[u8],
+    live_keys: &BTreeSet<String>,
+) -> BTreeMap<String, RemovedEnvKey> {
+    let mut removed_keys = BTreeMap::new();
+    let mut record = |commit: Option<String>, removed: BTreeSet<String>, added: &BTreeSet<_>| {
+        let Some(commit) = commit else { return };
+        for key in removed.difference(added) {
+            if !live_keys.contains(key) {
+                removed_keys
+                    .entry(key.clone())
+                    .or_insert_with(|| RemovedEnvKey {
+                        env_file: env_file.clone(),
+                        commit: commit.clone(),
+                    });
+            }
+        }
+    };
+
+    let mut commit = None;
+    let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
+    // Diff header lines such as `--- a/.env.example` come before the first hunk of each file.
+    let mut in_hunk = false;
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        if let Some(hash) = line.strip_prefix("COMMIT ") {
+            record(commit.take(), std::mem::take(&mut removed), &added);
+            added.clear();
+            commit = Some(hash.trim().to_owned());
+            in_hunk = false;
+        } else if line.starts_with("diff ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            let (set, content) = match line.split_at_checked(1) {
+                Some(("-", content)) => (&mut removed, content),
+                Some(("+", content)) => (&mut added, content),
+                _ => continue,
+            };
+            set.extend(env_line_key(content).map(str::to_owned));
+        }
+    }
+    record(commit, removed, &added);
+    removed_keys
+}
+
+/// Reads which keys every live env template lost over its Git history.
+///
+/// Returns empty history without running Git when there is no repository or no env template.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Git`] when a history query fails.
+pub fn load_env_history(
+    root: &Path,
+    history_state: HistoryState,
+    env_files: &[RepoPath],
+) -> Result<EnvKeyHistory, LoadError> {
+    let has_commits = || {
+        git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])
+            .is_ok_and(|output| output.status.success())
+    };
+    if history_state == HistoryState::NoGit || env_files.is_empty() || !has_commits() {
+        return Ok(EnvKeyHistory::default());
+    }
+    // An unreadable template contributes no live keys. It can only hide removals, never add one.
+    let live_keys: BTreeSet<String> = env_files
+        .iter()
+        .filter_map(|path| fs::read_to_string(root.join(path.as_str())).ok())
+        .flat_map(|source| parse_env_keys(&source))
+        .collect();
+    let mut history = BTreeMap::new();
+    for env_file in env_files {
+        let log = git_stdout(
+            root,
+            &[
+                "--literal-pathspecs",
+                "log",
+                "--follow",
+                "--patch",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--format=COMMIT %H",
+                "--",
+                env_file.as_str(),
+            ],
+        )?;
+        for (key, removal) in parse_env_history_patch(env_file, &log, &live_keys) {
+            history.entry(key).or_insert(removal);
+        }
+    }
+    Ok(EnvKeyHistory(history))
+}
+
+/// The live env templates, in path order.
+#[must_use]
+pub fn env_template_files(live_files: &BTreeSet<RepoPath>) -> Vec<RepoPath> {
+    live_files
+        .iter()
+        .filter(|path| ENV_TEMPLATE_NAMES.contains(&path.file_name()))
+        .cloned()
+        .collect()
+}
+
 /// Ancestor directories of `paths` that are symlinks on disk.
 fn symlinked_dirs<'a>(
     root: &Path,
@@ -403,5 +589,142 @@ mod tests {
         let history = parse_name_status_z(&bytes, &live(&[]));
         let expected: GitPathHistory = [(path("old.md"), deleted("c1"))].into_iter().collect();
         assert_eq!(history, expected);
+    }
+
+    fn keys(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|&key| key.to_owned()).collect()
+    }
+
+    fn removed_in(env_file: &str, commit: &str) -> RemovedEnvKey {
+        RemovedEnvKey {
+            env_file: path(env_file),
+            commit: commit.to_owned(),
+        }
+    }
+
+    /// Encodes commits (newest first) the way `git log --follow --patch -U0` prints them, each
+    /// with one hunk of `-` and `+` lines.
+    fn patch(commits: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut out = String::new();
+        for (hash, lines) in commits {
+            out.push_str("COMMIT ");
+            out.push_str(hash);
+            out.push_str(
+                "\n\ndiff --git a/.env.example b/.env.example\n\
+                 --- a/.env.example\n+++ b/.env.example\n@@ -1 +1 @@\n",
+            );
+            for line in *lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.into_bytes()
+    }
+
+    #[test]
+    fn parse_env_keys_reads_active_exported_and_commented_keys() {
+        let source = "# Database\nDATABASE_URL=postgres://localhost\n\
+                      export API_TOKEN=\"a=b\"\n  # SENTRY_DSN=\n#export OPT_FLAG=1\n\
+                      #  SPACED_KEY = 1\nWIN_KEY=1\r\n\
+                      PORT=3000\nDEBUG=true\nX_=1\nlower_key=1\nMixed_Key=1\n\
+                      # Set NOT_A_KEY to configure\nexport=1\nexportFOO_BAR=1\n";
+        assert_eq!(
+            parse_env_keys(source),
+            keys(&[
+                "API_TOKEN",
+                "DATABASE_URL",
+                "OPT_FLAG",
+                "SENTRY_DSN",
+                "SPACED_KEY",
+                "WIN_KEY",
+            ])
+        );
+    }
+
+    #[test]
+    fn env_history_parses_real_git_output() {
+        // Captured from `git log --follow` on a repository that added three keys, removed two
+        // and changed a value, renamed `.env.example` to `.env.template`, and added a key.
+        let bytes = b"COMMIT 4d203aacc326d77c4a6023ee9789084560364920\n\n\
+            diff --git a/.env.template b/.env.template\nindex 6323006..fa03558 100644\n\
+            --- a/.env.template\n+++ b/.env.template\n@@ -1,0 +2 @@ A_KEY=9\n+NEW_KEY=1\n\
+            COMMIT 6244c0afd4d60970f7d1a129bff814317c3c2ee0\n\n\
+            diff --git a/.env.example b/.env.template\nsimilarity index 100%\n\
+            rename from .env.example\nrename to .env.template\n\
+            COMMIT 958ed3577c0e45960d811e5272ef9d7173f9aab6\n\n\
+            diff --git a/.env.example b/.env.example\nindex e7bdbaf..6323006 100644\n\
+            --- a/.env.example\n+++ b/.env.example\n@@ -1,3 +1 @@\n\
+            -A_KEY=1\n-OLD_KEY=2\n-# OPT_KEY=3\n+A_KEY=9\n\
+            COMMIT 8b12b5ecc95b9d8744f77d098e0bb94dfe0357ea\n\n\
+            diff --git a/.env.example b/.env.example\nnew file mode 100644\n\
+            index 0000000..e7bdbaf\n--- /dev/null\n+++ b/.env.example\n@@ -0,0 +1,3 @@\n\
+            +A_KEY=1\n+OLD_KEY=2\n+# OPT_KEY=3\n";
+        let env_file = path(".env.template");
+        let removed = parse_env_history_patch(&env_file, bytes, &keys(&["A_KEY", "NEW_KEY"]));
+        let commit = "958ed3577c0e45960d811e5272ef9d7173f9aab6";
+        assert_eq!(
+            removed,
+            BTreeMap::from([
+                ("OLD_KEY".to_owned(), removed_in(".env.template", commit)),
+                ("OPT_KEY".to_owned(), removed_in(".env.template", commit)),
+            ])
+        );
+    }
+
+    #[test]
+    fn value_edits_and_commenting_out_are_not_removals() {
+        let bytes = patch(&[
+            ("c3", &["-API_URL=http://a", "+API_URL=http://b"]),
+            ("c2", &["-SENTRY_DSN=x", "+# SENTRY_DSN=x"]),
+            ("c1", &["-# EXPORT_ME=1", "+export EXPORT_ME=1"]),
+        ]);
+        let removed = parse_env_history_patch(&path(".env.example"), &bytes, &keys(&[]));
+        assert_eq!(removed, BTreeMap::new());
+    }
+
+    #[test]
+    fn live_keys_and_diff_headers_are_never_removals() {
+        let bytes = b"COMMIT c2\n\ndiff --git a/.env.example b/.env.example\n\
+            --- a/OLD_HEADER=1\n+++ b/.env.example\n@@ -1,2 +0,0 @@\n-BACK_AGAIN=1\n-GONE_KEY=1\n";
+        let removed = parse_env_history_patch(&path(".env.example"), bytes, &keys(&["BACK_AGAIN"]));
+        assert_eq!(
+            removed.keys().collect::<Vec<_>>(),
+            ["GONE_KEY"],
+            "a key re-added later or defined in another live template is not reported"
+        );
+    }
+
+    #[test]
+    fn newest_removal_wins() {
+        let bytes = patch(&[
+            ("c4", &["-OLD_KEY=2"]),
+            ("c3", &["+OLD_KEY=2"]),
+            ("c2", &["-OLD_KEY=1"]),
+        ]);
+        let removed = parse_env_history_patch(&path("app/.env.sample"), &bytes, &keys(&[]));
+        assert_eq!(
+            removed,
+            BTreeMap::from([("OLD_KEY".to_owned(), removed_in("app/.env.sample", "c4"))])
+        );
+    }
+
+    #[test]
+    fn env_template_files_match_by_file_name() {
+        let files = live(&[
+            ".env.example",
+            "api/.env.sample",
+            "web/.env.template",
+            ".env",
+            ".env.local.example",
+            "docs/env.example",
+        ]);
+        let found: Vec<_> = env_template_files(&files)
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            found,
+            [".env.example", "api/.env.sample", "web/.env.template"]
+        );
     }
 }
