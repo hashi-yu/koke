@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub mod config;
 pub mod git;
 pub mod markdown;
+pub mod snapshot;
 pub mod types;
 
 /// Failure to read the repository at the loader boundary.
@@ -16,6 +17,8 @@ pub mod types;
 pub enum LoadError {
     #[error("cannot read {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
+    #[error("cannot walk repository: {0}")]
+    Walk(#[from] ignore::Error),
     #[error("`git {command}` failed: {detail}")]
     Git { command: String, detail: String },
 }
