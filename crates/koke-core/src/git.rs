@@ -412,6 +412,9 @@ pub fn load_env_history<'a>(
     let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
     let named = named_in_files(root, &other_files, &history);
     history.retain(|key, _| !named.contains(key));
+    if history.is_empty() {
+        return Ok(EnvKeyHistory::default());
+    }
     let stale_lines = stale_lines(root, &history, documents);
     Ok(EnvKeyHistory::new(history, stale_lines))
 }
