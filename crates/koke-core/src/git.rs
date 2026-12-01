@@ -335,9 +335,13 @@ pub fn parse_env_history_patch(
     removed_keys
 }
 
-/// Reads which keys every live env template lost over its Git history, without keys that one of
-/// `other_files` still names, such as code that reads the variable with a default or a schema
-/// that moved it out of the template. The snapshot passes every live file except Markdown.
+/// Reads which keys every live env template lost over its Git history, then the lines of
+/// `documents` that name one of them and that `git blame` dates before its removal.
+///
+/// A key that one of `other_files` still names is dropped first, such as one that code reads with
+/// a default or that moved to a schema or compose file. The snapshot passes every live file
+/// except Markdown as `other_files`, and the Markdown files that `stale-env` checks as
+/// `documents`.
 ///
 /// Returns empty history without running Git when there is no repository or no env template.
 ///
