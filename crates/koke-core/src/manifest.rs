@@ -36,6 +36,8 @@ pub struct ManifestIndex {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageJsonManifest {
     pub path: RepoPath,
+    /// The package's `name`.
+    pub name: Option<String>,
     pub scripts: BTreeSet<String>,
     /// Names of every dependency, with and without its `@scope/`, and of each scope. `yarn run`
     /// and `bun run` also run binaries from dependencies, which are often named after them.
@@ -164,6 +166,10 @@ pub fn parse_package_json(
     }
     Some(PackageJsonManifest {
         path,
+        name: root
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         scripts,
         dependencies,
         has_workspaces: has_pnpm_workspace || root.contains_key("workspaces"),
@@ -574,6 +580,15 @@ mod tests {
         assert!(!manifest.has_workspaces);
         let pnpm = parse_package_json(path(PACKAGE_JSON), "{}", true).unwrap();
         assert!(pnpm.has_workspaces);
+    }
+
+    #[test]
+    fn package_json_name() {
+        assert_eq!(
+            package(r#"{"name": "bun"}"#).unwrap().name.as_deref(),
+            Some("bun")
+        );
+        assert_eq!(package(r#"{"name": 1}"#).unwrap().name, None);
     }
 
     #[test]

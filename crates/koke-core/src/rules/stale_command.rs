@@ -17,7 +17,8 @@
 //! between it and the root, so `packages/web/README.md` next to `packages/web/package.json` is
 //! not checked against the root `package.json`. A document that shows a manifest of that kind in
 //! a code block, such as a tutorial with an example justfile, is not checked against it either,
-//! and neither is Markdown in test data directories such as `fixtures/`.
+//! and neither is Markdown in test data directories such as `fixtures/`. The repository of a
+//! runner itself, such as Bun's, is not checked for that runner.
 
 mod shell;
 
@@ -181,6 +182,7 @@ pub fn check(
         .iter()
         .flat_map(|words| invocations(words))
         .filter(|invocation| !shown.contains(&invocation.runner.manifest()))
+        .filter(|invocation| !is_runner_repository(invocation.runner, snapshot))
         .filter_map(|invocation| check_invocation(doc, snapshot, &invocation))
         .collect()
 }
@@ -517,6 +519,21 @@ fn check_invocation(
         },
         fix: None,
     })
+}
+
+/// Whether the repository builds `runner` itself, as the Bun and just repositories do. Their
+/// documentation describes the runner on any project, not this repository's manifest.
+fn is_runner_repository(runner: Runner, snapshot: &RepositorySnapshot) -> bool {
+    let name = runner.as_str();
+    let manifests = &snapshot.manifests;
+    manifests
+        .package_json
+        .as_ref()
+        .is_some_and(|package| package.name.as_deref() == Some(name))
+        || manifests
+            .cargo_toml
+            .as_ref()
+            .is_some_and(|cargo| cargo.bins.contains(name))
 }
 
 /// Whether the root manifest is the one the runner would read for a command in `doc`: no

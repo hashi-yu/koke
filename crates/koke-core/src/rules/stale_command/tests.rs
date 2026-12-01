@@ -452,3 +452,22 @@ fn fixture_documents_are_not_checked() {
         1
     );
 }
+
+#[test]
+fn the_runners_own_repository_is_not_checked_for_that_runner() {
+    let package = (
+        "package.json",
+        r#"{"name": "bun", "scripts": {"build": "make"}}"#,
+    );
+    let source = sh("bun run start\nnpm run start");
+    assert_eq!(
+        messages(&run(&[package], &source)),
+        ["command `npm run start` is not defined in `package.json`"]
+    );
+    let cargo = ("Cargo.toml", "[package]\nname = \"just\"\n");
+    let files = [cargo, ("src/main.rs", ""), JUSTFILE];
+    assert_eq!(
+        run(&files, &sh("just hello\ncargo run --bin gone")).len(),
+        1
+    );
+}
