@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs `koke check` on real Git repositories and lists every broken-link and stale-path finding
-# with its source line, so a reviewer can audit the corpus for false positives.
+# Runs `koke check` on real Git repositories and lists every stale-path, stale-command, and
+# broken-link finding with its source line, so a reviewer can audit the corpus for false positives.
 #
 # Usage: scripts/verify-corpus.sh REPO [REPO...]
 #
@@ -10,7 +10,7 @@ set -uo pipefail
 if [ $# -eq 0 ]; then
   echo "usage: $0 REPO [REPO...]" >&2
   echo "Builds koke, checks each Git repository, and prints a summary plus every" >&2
-  echo "broken-link and stale-path finding for false-positive review." >&2
+  echo "stale-path, stale-command, and broken-link finding for false-positive review." >&2
   exit 2
 fi
 if ! command -v jq >/dev/null; then
@@ -61,7 +61,7 @@ for repo in "$@"; do
   index=$((index + 1))
   json="$work/$index.json"
   [ -s "$json" ] || continue
-  for rule in stale-path broken-link; do
+  for rule in stale-path stale-command broken-link; do
     findings=$(jq -r --arg rule "$rule" '
       .diagnostics[] | select(.rule == $rule)
       | [.file, (.span.start.line | tostring), (.span.start.column | tostring), .message,

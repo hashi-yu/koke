@@ -20,10 +20,11 @@ koke check [PATH] [--format human|json] [--config <FILE>]
 
 - `broken-link`: relative links, images, and `#heading` anchors whose target is missing. When Git history shows that a target was renamed or deleted, the report names the commit and, for renames, the replacement path.
 - `stale-path`: file paths in inline code, such as `` `src/old.rs:42` ``, that Git history shows were renamed or deleted. Rename fixes keep the original spelling and line reference. A path with no rename or deletion history is never reported, so placeholders like `path/to/file.ts` are ignored. Bare file names (`requirements.txt`) and paths in hidden directories (`.cargo/config`) usually name a kind of file, so they are checked only when written as `./name` or `/name`.
+- `stale-command`: commands in shell code blocks and inline code that run a script, target, recipe, or binary the repository does not define: `npm`, `pnpm`, `yarn`, or `bun run <script>` (scripts of any `package.json`), `make <target>`, `just <recipe>`, and `cargo run --bin <name>`. In a block with `$ ` prompts, only prompted lines are commands, and a `cd` ends the block. A command is skipped when it may run elsewhere or resolve the name another way: an option such as `-C` or `--filter`, a placeholder such as `<script>` or `TARGET`, a Makefile with `include` or a justfile with `import`, a nearer manifest of the same kind, or an example manifest shown in the same document.
 
 Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/O error.
 
-Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link stale-path -->`.
+Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link stale-path -->`. A comment directly above a code block's opening fence silences the whole block.
 
 In a shallow clone, koke warns that rename and deletion evidence may be incomplete, and `stale-path` cannot see paths removed before the clone depth. Fetch full history (`fetch-depth: 0` in `actions/checkout`) in CI.
 
@@ -39,10 +40,15 @@ exclude = ["docs/archive/**"]
 [rules]
 broken-link = true
 stale-path = true
+stale-command = true
 
 [stale-path]
 # Files where stale-path is off. These are the defaults; `exclude = []` checks every file.
-exclude = ["CHANGELOG.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
+exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
+
+[stale-command]
+# Files where stale-command is off, with the same defaults.
+exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
 ```
 
 Patterns follow `.gitignore` conventions and ignore case. A pattern without a `/` (other than a trailing one) matches a name at any depth, so `CHANGELOG.md` also matches `crates/core/CHANGELOG.md`. A pattern that matches a directory matches every path below it.
@@ -59,4 +65,4 @@ cargo check
 cargo test
 ```
 
-To audit precision on real repositories, run `scripts/verify-corpus.sh REPO...`. It builds `koke`, checks each repository, and prints a summary table plus every `broken-link` and `stale-path` finding with its source line.
+To audit precision on real repositories, run `scripts/verify-corpus.sh REPO...`. It builds `koke`, checks each repository, and prints a summary table plus every `stale-path`, `stale-command`, and `broken-link` finding with its source line.
