@@ -950,3 +950,31 @@ fn stale_env_handles_repositories_without_history() {
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 0, "{report}");
 }
+
+#[test]
+fn stale_env_ignores_removed_keys_that_files_other_than_markdown_still_name() {
+    let (repo, _) = repo_with_removed_env_keys();
+    repo.write(
+        "src/config.ts",
+        "export const url = process.env.LEGACY_DB_URL;\nconst OLD_API_KEY_V2 = 1;\n",
+    );
+    repo.write("docs/notes.md", "`OLD_API_KEY` is gone.\n");
+    repo.write("README.md", "Set `OLD_API_KEY` and `LEGACY_DB_URL`.\n");
+    repo.commit("docs");
+    // Untracked files that are not ignored count too.
+    repo.write("scripts/setup.sh", "echo \"$OLD_API_KEY\"\n");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+
+    fs::remove_file(repo.root().join("scripts/setup.sh")).unwrap();
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    let keys: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["evidence"]["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["OLD_API_KEY", "OLD_API_KEY"]);
+}

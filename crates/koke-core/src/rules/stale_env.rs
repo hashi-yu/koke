@@ -1,8 +1,9 @@
 //! `stale-env`: environment variables in inline code and fenced code blocks that Git history
 //! shows were removed from an env template such as `.env.example`.
 //!
-//! Only a key that some commit removed from a live template, and that no live template still
-//! defines, even in a comment, is reported. Any other upper-case name, such as `PATH` or a
+//! Only a key that some commit removed from a live template, that no live template still
+//! defines, even in a comment, and that no file other than Markdown still names is reported. A
+//! key that code still reads, or that moved to a schema or compose file, is not stale. Any other upper-case name, such as `PATH` or a
 //! constant, is never flagged. `diff` and `patch` blocks, which show removed lines on purpose,
 //! and Markdown in test data directories such as `fixtures/` are skipped.
 

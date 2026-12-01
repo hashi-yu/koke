@@ -192,8 +192,8 @@ pub struct RemovedEnvKey {
     pub commit: String,
 }
 
-/// Environment variables that Git history shows were removed from an env template and that no
-/// live env template defines, even in a comment.
+/// Environment variables that Git history shows were removed from an env template, that no live
+/// env template defines, even in a comment, and that no file other than Markdown still names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvKeyHistory(BTreeMap<String, RemovedEnvKey>);
 
@@ -308,7 +308,9 @@ pub fn parse_env_history_patch(
     removed_keys
 }
 
-/// Reads which keys every live env template lost over its Git history.
+/// Reads which keys every live env template lost over its Git history, without keys that a file
+/// other than Markdown in the work tree still names, such as code that reads the variable with a
+/// default or a schema that moved it out of the template.
 ///
 /// Returns empty history without running Git when there is no repository or no env template.
 ///
@@ -354,7 +356,39 @@ pub fn load_env_history(
             history.entry(key).or_insert(removal);
         }
     }
+    let named = named_outside_markdown(root, history.keys())?;
+    history.retain(|key, _| !named.contains(key));
     Ok(EnvKeyHistory(history))
+}
+
+/// The members of `keys` that some tracked or untracked, non-ignored text file other than
+/// Markdown names as a whole word, anywhere in the work tree.
+fn named_outside_markdown<'a>(
+    root: &Path,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<BTreeSet<String>, LoadError> {
+    let mut args = vec!["grep", "--untracked", "-I", "-h", "-o", "-w", "-F"];
+    let patterns: Vec<&str> = keys.flat_map(|key| ["-e", key.as_str()]).collect();
+    if patterns.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    args.extend(patterns);
+    args.extend([
+        "--",
+        ":(top)",
+        ":(top,exclude,icase)*.md",
+        ":(top,exclude,icase)*.markdown",
+    ]);
+    let output = git(root, &args).map_err(|error| git_error(&args[..1], error.to_string()))?;
+    // Exit status 1 means no file names any key.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(git_error(&args[..1], stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The live env templates, in path order.
