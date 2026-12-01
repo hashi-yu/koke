@@ -32,6 +32,7 @@ use crate::manifest::{
     CARGO_TOML, JUSTFILE_NAMES, MAKEFILE_NAMES, PACKAGE_JSON, PackageJsonManifest,
 };
 use crate::markdown::{CodeBlock, ParsedDocument};
+use crate::rules::is_test_fixture;
 use crate::snapshot::RepositorySnapshot;
 use crate::types::{Diagnostic, Evidence, RepoPath, RuleId, Severity, SourceSpan};
 
@@ -43,10 +44,6 @@ use shell::{Word, block_commands, inline_command, is_assignment};
 const NON_NAME_CHARS: [char; 18] = [
     '<', '>', '{', '}', '$', '*', '?', '[', ']', '\'', '"', '`', '(', ')', '\\', '=', '%', '/',
 ];
-
-/// Directories of test data. Markdown there is input to a test, often a sample README of some
-/// other project, not documentation of this repository.
-const FIXTURE_DIRS: [&str; 3] = ["fixtures", "__fixtures__", "testdata"];
 
 /// Extensions of files that `bun run` executes directly.
 const BUN_FILE_EXTENSIONS: [&str; 9] = ["js", "ts", "jsx", "tsx", "mjs", "cjs", "mts", "cts", "sh"];
@@ -158,11 +155,7 @@ pub fn check(
     snapshot: &RepositorySnapshot,
     config: &Config,
 ) -> Vec<Diagnostic> {
-    let in_fixtures = doc
-        .path
-        .ancestors()
-        .any(|dir| FIXTURE_DIRS.contains(&dir.file_name()));
-    if in_fixtures || config.is_stale_command_excluded(&doc.path) {
+    if is_test_fixture(&doc.path) || config.is_stale_command_excluded(&doc.path) {
         return Vec::new();
     }
     // A suppression comment cannot sit inside a fence, so one aimed at the opening fence line
