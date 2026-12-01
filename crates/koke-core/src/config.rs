@@ -24,8 +24,8 @@ use crate::types::{RepoPath, RuleId};
 /// The file `load_config` looks for in the repository root.
 pub const CONFIG_FILE: &str = "koke.toml";
 
-/// Documents that `stale-path` and `stale-command` skip unless their `exclude` list says
-/// otherwise. Changelogs name removed files and commands on purpose, including versioned ones
+/// Documents that `stale-path`, `stale-command`, and `stale-env` skip unless their `exclude` list
+/// says otherwise. Changelogs name removed files, commands, and variables on purpose, including versioned ones
 /// such as `CHANGELOG-2024.md`.
 pub const DEFAULT_RULE_EXCLUDE: [&str; 4] = [
     "CHANGELOG*.md",
@@ -41,6 +41,7 @@ pub struct Config {
     exclude: PathGlobs,
     stale_path_exclude: PathGlobs,
     stale_command_exclude: PathGlobs,
+    stale_env_exclude: PathGlobs,
 }
 
 impl Config {
@@ -68,6 +69,12 @@ impl Config {
     pub fn is_stale_command_excluded(&self, path: &RepoPath) -> bool {
         self.stale_command_exclude.matches(path)
     }
+
+    /// Returns whether `stale-env` skips the Markdown file at `path`.
+    #[must_use]
+    pub fn is_stale_env_excluded(&self, path: &RepoPath) -> bool {
+        self.stale_env_exclude.matches(path)
+    }
 }
 
 impl Default for Config {
@@ -77,6 +84,7 @@ impl Default for Config {
             exclude: PathGlobs::default(),
             stale_path_exclude: PathGlobs::rule_default(),
             stale_command_exclude: PathGlobs::rule_default(),
+            stale_env_exclude: PathGlobs::rule_default(),
         }
     }
 }
@@ -112,6 +120,7 @@ pub fn parse_config(source: &str) -> Result<Config, ConfigError> {
         exclude: PathGlobs::new(&raw.exclude)?,
         stale_path_exclude: raw.stale_path.exclude()?,
         stale_command_exclude: raw.stale_command.exclude()?,
+        stale_env_exclude: raw.stale_env.exclude()?,
     })
 }
 
@@ -145,6 +154,8 @@ struct RawConfig {
     stale_path: RawRuleSection,
     #[serde(default, rename = "stale-command")]
     stale_command: RawRuleSection,
+    #[serde(default, rename = "stale-env")]
+    stale_env: RawRuleSection,
 }
 
 /// A rule's own table, such as `[stale-path]`.
@@ -361,6 +372,39 @@ mod tests {
     }
 
     #[test]
+    fn stale_env_exclude_defaults_to_changelogs_and_is_independent() {
+        let excluded = |config: &Config, paths: &[&str]| -> Vec<bool> {
+            paths
+                .iter()
+                .map(|p| config.is_stale_env_excluded(&path(p)))
+                .collect()
+        };
+        let defaults = ["CHANGELOG.md", "docs/RELEASE_NOTES.md", "README.md"];
+        assert_eq!(excluded(&Config::default(), &defaults), [true, true, false]);
+        assert_eq!(
+            excluded(&parse_config("").unwrap(), &defaults),
+            [true, true, false]
+        );
+
+        let config = parse_config("[stale-env]\nexclude = [\"docs/migrations\"]\n").unwrap();
+        assert_eq!(
+            excluded(
+                &config,
+                &["docs/migrations/v2.md", "CHANGELOG.md", "README.md"]
+            ),
+            [true, false, false]
+        );
+        assert_eq!(stale_command_excluded(&config, &["CHANGELOG.md"]), [true]);
+        assert_eq!(
+            stale_path_excluded(&config, &["docs/migrations/v2.md"]),
+            [false]
+        );
+
+        let config = parse_config("[stale-env]\nexclude = []\n").unwrap();
+        assert_eq!(excluded(&config, &["CHANGELOG.md"]), [false]);
+    }
+
+    #[test]
     fn unknown_keys_and_bad_values_are_errors() {
         for source in [
             "exlude = []\n",
@@ -368,7 +412,7 @@ mod tests {
             "[rules]\nbroken-link = \"no\"\n",
             "[stale-path]\nexcludes = []\n",
             "[stale-command]\nexclude = \"docs\"\n",
-            "[stale-env]\nexclude = []\n",
+            "[stale-env]\nexclude = \"docs\"\n",
             "exclude = \"docs\"\n",
             "not toml",
         ] {
