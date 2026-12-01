@@ -796,3 +796,157 @@ fn stale_command_honors_exclude_suppression_and_rule_switch() {
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 0, "{report}");
 }
+
+/// A repository whose `.env.example` once listed `OLD_API_KEY` and `LEGACY_DB_URL`, removed in
+/// the returned commit. `SENTRY_DSN` is commented out and `API_URL` changes value.
+fn repo_with_removed_env_keys() -> (Fixture, String) {
+    let repo = Fixture::repo();
+    repo.write(
+        ".env.example",
+        "API_URL=http://localhost\nOLD_API_KEY=\nLEGACY_DB_URL=postgres://\nSENTRY_DSN=\n",
+    );
+    repo.commit("add env template");
+    repo.write(
+        ".env.example",
+        "API_URL=https://example.com\n# SENTRY_DSN=\nNEW_API_KEY=\n",
+    );
+    let removed = repo.commit("drop old keys");
+    (repo, removed)
+}
+
+#[test]
+fn stale_env_reports_keys_removed_from_env_template() {
+    let (repo, removed) = repo_with_removed_env_keys();
+    repo.write(
+        "README.md",
+        "# Setup\n\nSet `OLD_API_KEY` and `API_URL`.\n\n```sh\nexport LEGACY_DB_URL=x\n\
+         SENTRY_DSN=1 NEW_API_KEY=1 cargo run\n```\n\n```diff\n-OLD_API_KEY=\n```\n",
+    );
+    repo.commit("docs");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "env_key_removed", "key": "OLD_API_KEY", "env_file": ".env.example", "commit": removed}),
+            &json!({"kind": "env_key_removed", "key": "LEGACY_DB_URL", "env_file": ".env.example", "commit": removed}),
+        ]
+    );
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().all(|d| d["rule"] == "stale-env"));
+    assert_eq!(
+        diagnostics[1]["span"]["start"],
+        json!({"line": 6, "column": 8})
+    );
+    assert_eq!(
+        diagnostics[1]["span"]["end"],
+        json!({"line": 6, "column": 21})
+    );
+
+    let output = koke(repo.root(), &[]);
+    let root = repo.root().display();
+    let expected = format!(
+        "{root}/README.md:3:5 [stale-env] environment variable `OLD_API_KEY` was removed from `.env.example`\n  = removed in {}\n",
+        &removed[..7]
+    );
+    assert!(
+        stdout(&output).starts_with(&expected),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn stale_env_follows_env_template_renames() {
+    let (repo, removed) = repo_with_removed_env_keys();
+    repo.git(&["mv", ".env.example", ".env.template"]);
+    repo.commit("rename env template");
+    repo.write("README.md", "Set `OLD_API_KEY`.\n");
+    repo.commit("docs");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "env_key_removed", "key": "OLD_API_KEY", "env_file": ".env.template", "commit": removed})
+        ]
+    );
+}
+
+#[test]
+fn stale_env_ignores_keys_another_live_template_defines() {
+    let (repo, _) = repo_with_removed_env_keys();
+    repo.write("api/.env.sample", "# OLD_API_KEY=optional\n");
+    repo.write("README.md", "Set `OLD_API_KEY` and `LEGACY_DB_URL`.\n");
+    repo.commit("docs");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(evidence(&report).len(), 1);
+    assert_eq!(report["diagnostics"][0]["evidence"]["key"], "LEGACY_DB_URL");
+}
+
+#[test]
+fn stale_env_honors_exclude_and_suppression() {
+    let (repo, _) = repo_with_removed_env_keys();
+    repo.write("CHANGELOG.md", "- Removed `OLD_API_KEY`.\n");
+    repo.write(
+        "README.md",
+        "<!-- koke-ignore-next-line stale-env -->\n```sh\nOLD_API_KEY=1 make\n```\n\n\
+         <!-- koke-ignore-next-line stale-env -->\nUse `LEGACY_DB_URL`.\n",
+    );
+    repo.write(
+        "docs/upgrade.md",
+        "Rename `OLD_API_KEY` to `NEW_API_KEY`.\n",
+    );
+    repo.commit("docs");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(report["diagnostics"][0]["file"], "docs/upgrade.md");
+
+    repo.write(
+        "koke.toml",
+        "[stale-env]\nexclude = [\"docs/upgrade.md\"]\n",
+    );
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["diagnostics"][0]["file"], "CHANGELOG.md");
+
+    repo.write("koke.toml", "[rules]\nstale-env = false\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn stale_env_is_silent_in_a_shallow_clone() {
+    let (origin, _) = repo_with_removed_env_keys();
+    origin.write("README.md", "Set `OLD_API_KEY`.\n");
+    origin.commit("docs");
+    let clone = origin.shallow_clone();
+    let root = clone.root().join("clone");
+
+    let output = koke(&root, &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).contains("Environment variables removed from env templates"));
+    let (code, report) = json_report(&root);
+    assert_eq!(code, 0);
+    assert_eq!(report["history_state"], "shallow");
+}
+
+#[test]
+fn stale_env_handles_repositories_without_history() {
+    let dir = Fixture::plain();
+    dir.write(".env.example", "NEW_API_KEY=\n");
+    dir.write("README.md", "Set `OLD_API_KEY`.\n");
+    assert_eq!(json_report(dir.root()).0, 0);
+
+    let repo = Fixture::repo();
+    repo.write(".env.example", "NEW_API_KEY=\n");
+    repo.write("README.md", "Set `OLD_API_KEY`.\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
