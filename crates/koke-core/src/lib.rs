@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 pub mod config;
 pub mod git;
+pub mod manifest;
 pub mod markdown;
 pub mod rules;
 pub mod snapshot;

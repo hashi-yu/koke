@@ -1,6 +1,7 @@
 //! Rule dispatch, suppression filtering, and report assembly.
 
 pub mod broken_link;
+pub mod stale_command;
 pub mod stale_path;
 
 use crate::config::Config;
@@ -31,8 +32,11 @@ pub fn analyze_document(
         match rule {
             RuleId::BrokenLink => diagnostics.extend(broken_link::check(doc, snapshot)),
             RuleId::StalePath => diagnostics.extend(stale_path::check(doc, snapshot, config)),
-            // Implemented in later milestones.
-            RuleId::StaleCommand | RuleId::StaleEnv => {}
+            RuleId::StaleCommand => {
+                diagnostics.extend(stale_command::check(doc, snapshot, config));
+            }
+            // Implemented in a later milestone.
+            RuleId::StaleEnv => {}
         }
     }
     diagnostics.retain(|diagnostic| {
@@ -81,6 +85,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::parse_config;
     use crate::git::{GitPathHistory, PathHistory};
+    use crate::manifest::ManifestIndex;
     use crate::markdown::parse_markdown;
     use crate::types::RepoPath;
 
@@ -88,7 +93,7 @@ pub(crate) mod tests {
         RepoPath::parse(value).unwrap()
     }
 
-    /// Builds a snapshot from `(path, contents)` pairs; `.md` files are parsed.
+    /// Builds a snapshot from `(path, contents)` pairs; `.md` files and manifests are parsed.
     pub(crate) fn snapshot_with(
         files: &[(&str, &str)],
         history: &[(&str, PathHistory)],
@@ -100,6 +105,11 @@ pub(crate) mod tests {
             .filter(|(name, _)| Path::new(name).extension() == Some("md".as_ref()))
             .map(|(name, source)| (path(name), parse_markdown(path(name), source)))
             .collect();
+        let sources = files
+            .iter()
+            .map(|(name, source)| (path(name), (*source).to_owned()))
+            .collect();
+        let manifests = ManifestIndex::build(&live_files, &sources);
         let git_paths: GitPathHistory = history
             .iter()
             .map(|(name, fate)| (path(name), fate.clone()))
@@ -108,6 +118,7 @@ pub(crate) mod tests {
             live_files,
             live_dirs,
             documents,
+            manifests,
             history_state: HistoryState::Complete,
             git_paths,
         }

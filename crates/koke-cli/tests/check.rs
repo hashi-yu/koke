@@ -680,3 +680,119 @@ fn default_path_is_current_directory() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).starts_with("README.md:1:1 [broken-link]"));
 }
+
+/// A repository whose manifests define `build` everywhere: a `package.json` script, a Makefile
+/// target, a justfile recipe, and a Cargo binary.
+fn repo_with_manifests() -> Fixture {
+    let repo = Fixture::repo();
+    repo.write("package.json", r#"{"scripts": {"build": "tsc"}}"#);
+    repo.write("Makefile", ".PHONY: build\nbuild:\n\tcargo build\n");
+    repo.write("justfile", "build:\n    cargo build\n");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"build\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write("src/main.rs", "fn main() {}\n");
+    repo
+}
+
+#[test]
+fn stale_command_reports_commands_missing_from_each_manifest() {
+    let repo = repo_with_manifests();
+    repo.write(
+        "README.md",
+        "# Project\n\n```sh\nnpm run build\nnpm run deploy\nmake build release\njust lint\n\
+         cargo run --bin build\ncargo run --bin old-cli\n```\n\nThen run `pnpm run serve`.\n",
+    );
+    repo.commit("initial");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().all(|d| d["rule"] == "stale-command"));
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "command_missing", "manifest": "package.json", "runner": "npm", "command": "deploy"}),
+            &json!({"kind": "command_missing", "manifest": "Makefile", "runner": "make", "command": "release"}),
+            &json!({"kind": "command_missing", "manifest": "justfile", "runner": "just", "command": "lint"}),
+            &json!({"kind": "command_missing", "manifest": "Cargo.toml", "runner": "cargo", "command": "old-cli"}),
+            &json!({"kind": "command_missing", "manifest": "package.json", "runner": "pnpm", "command": "serve"}),
+        ]
+    );
+    assert_eq!(
+        diagnostics[1]["span"]["start"],
+        json!({"line": 6, "column": 1})
+    );
+    assert_eq!(
+        diagnostics[1]["span"]["end"],
+        json!({"line": 6, "column": 19})
+    );
+    assert_eq!(diagnostics[1]["severity"], "error");
+    assert_eq!(diagnostics[1]["fix"], Value::Null);
+
+    let output = koke(repo.root(), &[]);
+    let root = repo.root().display();
+    let stdout = stdout(&output);
+    for line in [
+        format!(
+            "{root}/README.md:5:1 [stale-command] command `npm run deploy` is not defined in `package.json`"
+        ),
+        format!(
+            "{root}/README.md:6:1 [stale-command] target `release` is not defined in `Makefile`"
+        ),
+        format!("{root}/README.md:7:1 [stale-command] recipe `lint` is not defined in `justfile`"),
+        format!(
+            "{root}/README.md:9:1 [stale-command] binary `old-cli` is not defined in `Cargo.toml`"
+        ),
+        format!(
+            "{root}/README.md:12:10 [stale-command] command `pnpm run serve` is not defined in `package.json`"
+        ),
+    ] {
+        assert!(stdout.contains(&format!("{line}\n")), "{line}\n{stdout}");
+    }
+}
+
+#[test]
+fn stale_command_honors_exclude_suppression_and_rule_switch() {
+    let repo = repo_with_manifests();
+    repo.write("CHANGELOG.md", "- Removed `make release`.\n");
+    repo.write(
+        "docs/upstream.md",
+        "Run `make install` in the vendored library.\n",
+    );
+    repo.write(
+        "README.md",
+        "<!-- koke-ignore-next-line stale-command -->\n```sh\nmake release\n```\n\n\
+         <!-- koke-ignore-next-line stale-command -->\nRun `just lint`.\n\n`npm run deploy`\n",
+    );
+    repo.commit("initial");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "command_missing", "manifest": "package.json", "runner": "npm", "command": "deploy"}),
+            &json!({"kind": "command_missing", "manifest": "Makefile", "runner": "make", "command": "install"}),
+        ]
+    );
+
+    repo.write(
+        "koke.toml",
+        "[stale-command]\nexclude = [\"docs/upstream.md\", \"README.md\"]\n",
+    );
+    let (code, report) = json_report(repo.root());
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "command_missing", "manifest": "Makefile", "runner": "make", "command": "release"})
+        ],
+        "an explicit list replaces the changelog default"
+    );
+    assert_eq!(code, 1);
+
+    repo.write("koke.toml", "[rules]\nstale-command = false\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
