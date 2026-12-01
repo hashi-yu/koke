@@ -390,7 +390,12 @@ fn suppression_comments_silence_blocks_and_lines() {
 #[test]
 fn excluded_documents_are_not_checked() {
     let source = "- Removed `make gone`.\n";
-    for name in ["CHANGELOG.md", "pkg/HISTORY.md"] {
+    for name in [
+        "CHANGELOG.md",
+        "pkg/HISTORY.md",
+        "CHANGELOG-2024.md",
+        "pkg/CHANGELOG-v4.md",
+    ] {
         assert_eq!(
             run_doc_with(name, &[MAKEFILE], source, &Config::default()),
             [],

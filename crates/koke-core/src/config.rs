@@ -25,9 +25,10 @@ use crate::types::{RepoPath, RuleId};
 pub const CONFIG_FILE: &str = "koke.toml";
 
 /// Documents that `stale-path` and `stale-command` skip unless their `exclude` list says
-/// otherwise. Changelogs name removed files and commands on purpose.
+/// otherwise. Changelogs name removed files and commands on purpose, including versioned ones
+/// such as `CHANGELOG-2024.md`.
 pub const DEFAULT_RULE_EXCLUDE: [&str; 4] = [
-    "CHANGELOG.md",
+    "CHANGELOG*.md",
     "CHANGES.md",
     "HISTORY.md",
     "RELEASE_NOTES.md",
@@ -262,11 +263,13 @@ mod tests {
                         "docs/History.md",
                         "RELEASE_NOTES.md",
                         "CHANGES.md",
+                        "CHANGELOG-2024.md",
+                        "pkg/changelog_v1.md",
                         "README.md",
-                        "docs/CHANGELOG-guide.md",
+                        "docs/CHANGES-guide.md",
                     ]
                 ),
-                [true, true, true, true, true, true, false, false]
+                [true, true, true, true, true, true, true, true, false, false]
             );
             assert_eq!(
                 stale_command_excluded(&config, &["CHANGELOG.md", "pkg/HISTORY.md", "README.md"]),
