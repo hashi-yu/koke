@@ -1,25 +1,26 @@
 //! `stale-command`: commands in shell code blocks and inline code that run a `package.json`
 //! script, Makefile target, justfile recipe, or Cargo binary that the repository does not define.
 //!
-//! Precision comes first. A command is checked only when it runs from the repository root
-//! against a root manifest that koke read completely, and only in the forms below. Anything that
-//! may point the tool at another directory or file, or that the tool may resolve some other way,
-//! is skipped:
+//! Precision comes first. A command is checked only when it runs from the repository root, the
+//! root manifest of its kind exists, and every manifest of that kind was read completely, and
+//! only in the forms below. A name counts as defined when any manifest of its kind in the
+//! repository defines it, since root documentation often describes a package or subdirectory.
+//! Anything that may point the tool at another directory or file, or that the tool may resolve
+//! some other way, is skipped:
 //!
-//! - `npm run`, `pnpm run`, `yarn run`, and `bun run`: scripts in the root `package.json`, or in
-//!   any other `package.json`, since monorepo documentation describes its packages' scripts too.
-//!   `yarn run` and `bun run` also run dependency binaries, so dependency names are skipped.
-//! - `make`: explicit targets of the root Makefile, unless it uses `include`, pattern rules,
-//!   `.DEFAULT`, or `$`-expanded rules.
-//! - `just`: recipes and aliases of the root justfile, unless it uses `import` or `mod`.
-//! - `cargo run --bin`: binaries of any package in the repository.
+//! - `npm run`, `pnpm run`, `yarn run`, and `bun run`: scripts. `yarn run` and `bun run` also run
+//!   binaries from `node_modules/.bin`, so dependency names and words of scripts are skipped.
+//! - `make`: explicit targets, unless a Makefile uses `include`, `.DEFAULT`, a function call such
+//!   as `$(eval ...)`, or a pattern or `$`-expanded rule that could produce a name koke checks.
+//! - `just`: recipes and aliases, unless a justfile uses `import` or `mod`.
+//! - `cargo run --bin`: binaries of any package.
 //!
-//! A document is checked against a root manifest only when no manifest of the same kind sits
-//! between it and the root, so `packages/web/README.md` next to `packages/web/package.json` is
-//! not checked against the root `package.json`. A document that shows a manifest of that kind in
-//! a code block, such as a tutorial with an example justfile, is not checked against it either,
-//! and neither is Markdown in test data directories such as `fixtures/`. The repository of a
-//! runner itself, such as Bun's, is not checked for that runner.
+//! A document is checked only when no manifest of the same kind sits between it and the root, so
+//! `packages/web/README.md` next to `packages/web/package.json` is not checked for scripts. A
+//! document that shows a manifest of that kind in a code block, such as a tutorial with an
+//! example justfile, is not checked for that kind either, and neither is Markdown in test data
+//! directories such as `fixtures/`. The repository of a runner itself, such as Bun's, is not
+//! checked for that runner.
 
 mod shell;
 

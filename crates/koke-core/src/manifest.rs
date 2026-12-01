@@ -26,7 +26,8 @@ pub const CARGO_TOML: &str = "Cargo.toml";
 
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 
-/// The command-defining manifests at the repository root.
+/// The command-defining manifest of each kind at the repository root, with the names that other
+/// manifests of the same kind in the repository define.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManifestIndex {
     /// `None` when there is no root `package.json` or it is not a JSON object with an object
