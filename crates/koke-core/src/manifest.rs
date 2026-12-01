@@ -1,5 +1,9 @@
-//! Root manifests that name runnable commands: `package.json` scripts, Makefile targets,
-//! justfile recipes, and Cargo binaries.
+//! Manifests that name runnable commands: `package.json` scripts, Makefile targets, justfile
+//! recipes, and Cargo binaries.
+//!
+//! The root manifest of each kind is the one a command run from the repository root reads.
+//! Names that other manifests of the same kind define are kept too, because documentation at
+//! the root often describes a package or subdirectory.
 //!
 //! Every parser is pure. A manifest that koke cannot read completely, such as a Makefile that
 //! includes another file, is marked incomplete so that rules skip it instead of guessing.
@@ -42,10 +46,11 @@ pub struct PackageJsonManifest {
     /// Scripts of every other `package.json` in the repository. Documentation at the root of a
     /// monorepo often describes scripts that its packages define.
     pub nested_scripts: BTreeSet<String>,
-    /// Names of the dependencies of every `package.json` in the repository, with and without
-    /// their `@scope/`, and of each scope. `yarn run` and `bun run` also run binaries from
-    /// dependencies, which are often named after them.
-    pub dependencies: BTreeSet<String>,
+    /// Names that may be binaries in `node_modules/.bin`, which `yarn run` and `bun run` also
+    /// run: each dependency's name, with and without its `@scope/`, and its scope, and every word
+    /// of every script, since scripts run binaries by name. Collected from every `package.json`
+    /// in the repository.
+    pub binaries: BTreeSet<String>,
     /// `workspaces` is set, or `pnpm-workspace.yaml` exists.
     pub has_workspaces: bool,
 }
@@ -55,9 +60,12 @@ pub struct MakefileManifest {
     pub path: RepoPath,
     /// Explicit targets and `.PHONY` prerequisites.
     pub targets: BTreeSet<String>,
-    /// `false` when an `include`, a `.DEFAULT` rule, a function call such as `$(eval ...)`, or a
-    /// pattern rule or `$`-expanded target that could produce a name without `.` or `/` may
-    /// define targets that `targets` lacks.
+    /// Targets of every other Makefile in the repository. Documentation at the root often
+    /// describes targets that a subdirectory's Makefile defines, such as `make html` in `docs/`.
+    pub nested_targets: BTreeSet<String>,
+    /// `false` when, in any Makefile in the repository, an `include`, a `.DEFAULT` rule, a
+    /// function call such as `$(eval ...)`, or a pattern rule or `$`-expanded target that could
+    /// produce a name without `.` or `/` may define targets that koke cannot see.
     pub is_complete: bool,
 }
 
@@ -66,7 +74,10 @@ pub struct JustfileManifest {
     pub path: RepoPath,
     /// Recipe names and aliases.
     pub recipes: BTreeSet<String>,
-    /// `false` when an `import` or `mod` may define recipes that `recipes` lacks.
+    /// Recipes and aliases of every other justfile in the repository.
+    pub nested_recipes: BTreeSet<String>,
+    /// `false` when an `import` or `mod` in any justfile in the repository may define recipes
+    /// that koke cannot see.
     pub is_complete: bool,
 }
 
@@ -80,22 +91,20 @@ pub struct CargoManifest {
 }
 
 impl ManifestIndex {
-    /// Files whose contents [`ManifestIndex::build`] reads: the root manifests and every
-    /// `package.json` and `Cargo.toml`.
+    /// Files whose contents [`ManifestIndex::build`] reads: every `package.json`, Makefile,
+    /// justfile, and `Cargo.toml`.
     pub fn source_files(live_files: &BTreeSet<RepoPath>) -> impl Iterator<Item = &RepoPath> {
-        live_files.iter().filter(|path| match path.parent() {
-            None => {
-                let name = path.as_str();
-                name == PACKAGE_JSON
-                    || name == CARGO_TOML
-                    || MAKEFILE_NAMES.contains(&name)
-                    || JUSTFILE_NAMES.contains(&name)
-            }
-            Some(_) => matches!(path.file_name(), CARGO_TOML | PACKAGE_JSON),
+        live_files.iter().filter(|path| {
+            let name = path.file_name();
+            name == PACKAGE_JSON
+                || name == CARGO_TOML
+                || MAKEFILE_NAMES.contains(&name)
+                || JUSTFILE_NAMES.contains(&name)
         })
     }
 
-    /// Indexes the root manifests. `sources` holds the contents of the files that
+    /// Indexes the root manifests, adding what other manifests of the same kind in the
+    /// repository define. `sources` holds the contents of the files that
     /// [`ManifestIndex::source_files`] names; a missing entry means the file was unreadable.
     #[must_use]
     pub fn build(live_files: &BTreeSet<RepoPath>, sources: &BTreeMap<RepoPath, String>) -> Self {
@@ -117,29 +126,67 @@ impl ManifestIndex {
                     .filter_map(|file| parse_package_json(file.clone(), source(file)?, false));
                 for member in nested {
                     package.nested_scripts.extend(member.scripts);
-                    package.dependencies.extend(member.dependencies);
+                    package.binaries.extend(member.binaries);
                 }
                 Some(package)
             }),
-            makefile: root_file(&MAKEFILE_NAMES).map(|path| match source(&path) {
-                Some(source) => parse_makefile(path, source),
-                None => MakefileManifest {
-                    path,
-                    targets: BTreeSet::new(),
-                    is_complete: false,
-                },
+            makefile: root_file(&MAKEFILE_NAMES).map(|path| {
+                let mut root = read_makefile(&path, sources);
+                for other in files_named(live_files, &MAKEFILE_NAMES).filter(|f| **f != path) {
+                    let nested = read_makefile(other, sources);
+                    root.nested_targets.extend(nested.targets);
+                    root.is_complete &= nested.is_complete;
+                }
+                root
             }),
-            justfile: root_file(&JUSTFILE_NAMES).map(|path| match source(&path) {
-                Some(source) => parse_justfile(path, source),
-                None => JustfileManifest {
-                    path,
-                    recipes: BTreeSet::new(),
-                    is_complete: false,
-                },
+            justfile: root_file(&JUSTFILE_NAMES).map(|path| {
+                let mut root = read_justfile(&path, sources);
+                for other in files_named(live_files, &JUSTFILE_NAMES).filter(|f| **f != path) {
+                    let nested = read_justfile(other, sources);
+                    root.nested_recipes.extend(nested.recipes);
+                    root.is_complete &= nested.is_complete;
+                }
+                root
             }),
             cargo_toml: root_file(&[CARGO_TOML])
                 .map(|path| parse_cargo_manifest(path, live_files, sources)),
         }
+    }
+}
+
+/// Every live file named one of `names`, at any depth.
+fn files_named<'a>(
+    live_files: &'a BTreeSet<RepoPath>,
+    names: &'a [&str],
+) -> impl Iterator<Item = &'a RepoPath> {
+    live_files
+        .iter()
+        .filter(|file| names.contains(&file.file_name()))
+}
+
+/// Parses the Makefile at `path`, or marks it incomplete when it was unreadable.
+fn read_makefile(path: &RepoPath, sources: &BTreeMap<RepoPath, String>) -> MakefileManifest {
+    match sources.get(path) {
+        Some(source) => parse_makefile(path.clone(), source),
+        None => MakefileManifest {
+            path: path.clone(),
+            targets: BTreeSet::new(),
+            nested_targets: BTreeSet::new(),
+            is_complete: false,
+        },
+    }
+}
+
+/// Parses the justfile at `path`, or marks it incomplete when it was unreadable.
+fn read_justfile(path: &RepoPath, sources: &BTreeMap<RepoPath, String>) -> JustfileManifest {
+    match sources.get(path) {
+        Some(source) => parse_justfile(path.clone(), source),
+        None => JustfileManifest {
+            path: path.clone(),
+            recipes: BTreeSet::new(),
+            nested_recipes: BTreeSet::new(),
+            is_complete: false,
+        },
     }
 }
 
@@ -154,12 +201,19 @@ pub fn parse_package_json(
     let serde_json::Value::Object(root) = serde_json::from_str(source).ok()? else {
         return None;
     };
+    let empty = serde_json::Map::new();
     let scripts = match root.get("scripts") {
-        None => BTreeSet::new(),
-        Some(serde_json::Value::Object(scripts)) => scripts.keys().cloned().collect(),
+        None => &empty,
+        Some(serde_json::Value::Object(scripts)) => scripts,
         Some(_) => return None,
     };
-    let mut dependencies = BTreeSet::new();
+    let mut binaries: BTreeSet<String> = scripts
+        .values()
+        .filter_map(serde_json::Value::as_str)
+        .flat_map(|command| command.split(|c: char| c.is_whitespace() || "&|;()".contains(c)))
+        .filter(|word| !word.is_empty() && !word.starts_with('-'))
+        .map(str::to_owned)
+        .collect();
     for field in [
         "dependencies",
         "devDependencies",
@@ -170,10 +224,10 @@ pub fn parse_package_json(
             continue;
         };
         for name in deps.keys() {
-            dependencies.insert(name.clone());
+            binaries.insert(name.clone());
             if let Some((scope, bare)) = name.strip_prefix('@').and_then(|n| n.split_once('/')) {
-                dependencies.insert(scope.to_owned());
-                dependencies.insert(bare.to_owned());
+                binaries.insert(scope.to_owned());
+                binaries.insert(bare.to_owned());
             }
         }
     }
@@ -184,8 +238,8 @@ pub fn parse_package_json(
             .get("name")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
-        scripts,
-        dependencies,
+        scripts: scripts.keys().cloned().collect(),
+        binaries,
         has_workspaces: has_pnpm_workspace || root.contains_key("workspaces"),
     })
 }
@@ -258,6 +312,7 @@ pub fn parse_makefile(path: RepoPath, source: &str) -> MakefileManifest {
     MakefileManifest {
         path,
         targets,
+        nested_targets: BTreeSet::new(),
         is_complete,
     }
 }
@@ -367,6 +422,7 @@ pub fn parse_justfile(path: RepoPath, source: &str) -> JustfileManifest {
     JustfileManifest {
         path,
         recipes,
+        nested_recipes: BTreeSet::new(),
         is_complete,
     }
 }
@@ -574,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn package_json_scripts_dependencies_and_workspaces() {
+    fn package_json_scripts_binaries_and_workspaces() {
         let manifest = package(
             r#"{"scripts": {"build": "tsc", "test:unit": "vitest"},
                 "dependencies": {"vite": "1"},
@@ -584,8 +640,16 @@ mod tests {
         .unwrap();
         assert_eq!(names(&manifest.scripts), ["build", "test:unit"]);
         assert_eq!(
-            names(&manifest.dependencies),
-            ["@biomejs/biome", "biome", "biomejs", "typescript", "vite"]
+            names(&manifest.binaries),
+            [
+                "@biomejs/biome",
+                "biome",
+                "biomejs",
+                "tsc",
+                "typescript",
+                "vite",
+                "vitest"
+            ]
         );
         assert!(manifest.has_workspaces);
 
@@ -860,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn index_collects_scripts_and_dependencies_of_every_package() {
+    fn index_collects_scripts_and_binaries_of_every_package() {
         let live = files(&["package.json", "web/package.json", "bad/package.json"]);
         let sources = sources(&[
             ("package.json", r#"{"scripts": {"dev": "vite"}}"#),
@@ -873,7 +937,7 @@ mod tests {
         let package = ManifestIndex::build(&live, &sources).package_json.unwrap();
         assert_eq!(names(&package.scripts), ["dev"]);
         assert_eq!(names(&package.nested_scripts), ["serve"]);
-        assert_eq!(names(&package.dependencies), ["tsx"]);
+        assert_eq!(names(&package.binaries), ["tsx", "vite", "x"]);
     }
 
     #[test]

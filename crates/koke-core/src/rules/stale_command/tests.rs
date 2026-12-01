@@ -478,3 +478,47 @@ fn scripts_and_binaries_of_any_package_in_the_repository_are_not_reported() {
         ["command `npm run gone` is not defined in `package.json`"]
     );
 }
+
+#[test]
+fn targets_and_recipes_of_nested_makefiles_and_justfiles_are_not_reported() {
+    let files = [
+        MAKEFILE,
+        JUSTFILE,
+        ("docs/Makefile", "html:\n"),
+        ("tools/justfile", "release:\n"),
+    ];
+    let source = "```sh\ncd docs\n```\n\n```sh\nmake html\njust release\nmake gone\n```\n\n\
+                  In `docs/`, run `make html`.\n";
+    assert_eq!(
+        messages(&run(&files, source)),
+        ["target `gone` is not defined in `Makefile`"]
+    );
+}
+
+#[test]
+fn incomplete_nested_makefiles_and_justfiles_disable_the_check() {
+    let sphinx = (
+        "docs/Makefile",
+        "help:\n%: Makefile\n\t@sphinx-build -M $@\n",
+    );
+    assert_eq!(run(&[MAKEFILE, sphinx], &sh("make html")), []);
+    let imported = ("tools/justfile", "import 'more.just'\n");
+    assert_eq!(run(&[JUSTFILE, imported], &sh("just release")), []);
+}
+
+#[test]
+fn binaries_that_scripts_run_are_not_reported_for_yarn_and_bun() {
+    let package = (
+        "package.json",
+        r#"{"scripts": {"check": "tsc --noEmit && cross-env CI=1 vitest run"},
+            "devDependencies": {"typescript": "5"}}"#,
+    );
+    let source = sh("yarn run tsc\nbun run vitest\nyarn run gone\nnpm run tsc");
+    assert_eq!(
+        messages(&run(&[package], &source)),
+        [
+            "command `yarn run gone` is not defined in `package.json`",
+            "command `npm run tsc` is not defined in `package.json`",
+        ]
+    );
+}

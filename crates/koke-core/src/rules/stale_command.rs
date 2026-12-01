@@ -485,7 +485,10 @@ fn check_invocation(
         }
         Runner::Make => {
             let makefile = manifests.makefile.as_ref().filter(|m| m.is_complete)?;
-            if makefile.targets.contains(name) || is_file_target(name, &snapshot.live_files) {
+            if makefile.targets.contains(name)
+                || makefile.nested_targets.contains(name)
+                || is_file_target(name, &snapshot.live_files)
+            {
                 return None;
             }
             let message = format!("target `{name}` is not defined in `{}`", makefile.path);
@@ -493,7 +496,7 @@ fn check_invocation(
         }
         Runner::Just => {
             let justfile = manifests.justfile.as_ref().filter(|j| j.is_complete)?;
-            if justfile.recipes.contains(name) {
+            if justfile.recipes.contains(name) || justfile.nested_recipes.contains(name) {
                 return None;
             }
             let message = format!("recipe `{name}` is not defined in `{}`", justfile.path);
@@ -567,7 +570,8 @@ fn is_builtin_script(runner: Runner, name: &str, snapshot: &RepositorySnapshot) 
     }
 }
 
-/// `yarn run` and `bun run` fall back to dependency binaries, and `bun run` to files.
+/// `yarn run` and `bun run` fall back to binaries in `node_modules/.bin`, and `bun run` to
+/// files.
 fn runs_other_than_scripts(
     runner: Runner,
     name: &str,
@@ -575,9 +579,9 @@ fn runs_other_than_scripts(
     snapshot: &RepositorySnapshot,
 ) -> bool {
     match runner {
-        Runner::Yarn => package.dependencies.contains(name),
+        Runner::Yarn => package.binaries.contains(name),
         Runner::Bun => {
-            package.dependencies.contains(name)
+            package.binaries.contains(name)
                 || name.contains('/')
                 || Path::new(name)
                     .extension()
