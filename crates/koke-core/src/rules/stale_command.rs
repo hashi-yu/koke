@@ -15,7 +15,8 @@
 //!
 //! A document is checked against a root manifest only when no manifest of the same kind sits
 //! between it and the root, so `packages/web/README.md` next to `packages/web/package.json` is
-//! not checked against the root `package.json`.
+//! not checked against the root `package.json`. A document that shows a manifest of that kind in
+//! a code block, such as a tutorial with an example justfile, is not checked against it either.
 
 mod shell;
 
@@ -26,7 +27,7 @@ use crate::config::Config;
 use crate::manifest::{
     CARGO_TOML, JUSTFILE_NAMES, MAKEFILE_NAMES, PACKAGE_JSON, PackageJsonManifest,
 };
-use crate::markdown::ParsedDocument;
+use crate::markdown::{CodeBlock, ParsedDocument};
 use crate::snapshot::RepositorySnapshot;
 use crate::types::{Diagnostic, Evidence, RepoPath, RuleId, Severity, SourceSpan};
 
@@ -78,13 +79,54 @@ impl Runner {
         }
     }
 
-    /// File names of the manifest kind this runner reads.
-    fn manifest_names(self) -> &'static [&'static str] {
+    fn manifest(self) -> ManifestKind {
         match self {
-            Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun => &[PACKAGE_JSON],
-            Self::Make => &MAKEFILE_NAMES,
-            Self::Just => &JUSTFILE_NAMES,
-            Self::Cargo => &[CARGO_TOML],
+            Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun => ManifestKind::PackageJson,
+            Self::Make => ManifestKind::Makefile,
+            Self::Just => ManifestKind::Justfile,
+            Self::Cargo => ManifestKind::CargoToml,
+        }
+    }
+}
+
+/// The kind of manifest a runner reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestKind {
+    PackageJson,
+    Makefile,
+    Justfile,
+    CargoToml,
+}
+
+impl ManifestKind {
+    const ALL: [Self; 4] = [
+        Self::PackageJson,
+        Self::Makefile,
+        Self::Justfile,
+        Self::CargoToml,
+    ];
+
+    fn file_names(self) -> &'static [&'static str] {
+        match self {
+            Self::PackageJson => &[PACKAGE_JSON],
+            Self::Makefile => &MAKEFILE_NAMES,
+            Self::Justfile => &JUSTFILE_NAMES,
+            Self::CargoToml => &[CARGO_TOML],
+        }
+    }
+
+    /// Whether `block` shows a manifest of this kind. A document that does is teaching with an
+    /// example manifest, and its commands run that example, not the repository's.
+    fn is_shown_in(self, block: &CodeBlock) -> bool {
+        let lang = block.lang.as_deref().unwrap_or_default();
+        let contains = |needle: &str| block.lines.iter().any(|line| line.text.contains(needle));
+        match self {
+            Self::PackageJson => {
+                matches!(lang, "json" | "jsonc" | "json5") && contains("\"scripts\"")
+            }
+            Self::Makefile => matches!(lang, "make" | "makefile" | "mk"),
+            Self::Justfile => matches!(lang, "just" | "justfile"),
+            Self::CargoToml => lang == "toml" && (contains("[[bin]]") || contains("[package]")),
         }
     }
 }
@@ -122,9 +164,14 @@ pub fn check(
         .flat_map(block_commands);
     let inline_commands = doc.inline_codes.iter().filter_map(inline_command);
     let commands: Vec<Vec<Word>> = block_commands.chain(inline_commands).collect();
+    let shown: Vec<ManifestKind> = ManifestKind::ALL
+        .into_iter()
+        .filter(|kind| doc.code_blocks.iter().any(|block| kind.is_shown_in(block)))
+        .collect();
     commands
         .iter()
         .flat_map(|words| invocations(words))
+        .filter(|invocation| !shown.contains(&invocation.runner.manifest()))
         .filter_map(|invocation| check_invocation(doc, snapshot, &invocation))
         .collect()
 }
@@ -472,7 +519,7 @@ fn is_governed_by_root(
     runner: Runner,
 ) -> bool {
     !doc.path.ancestors().any(|dir| {
-        runner.manifest_names().iter().any(|name| {
+        runner.manifest().file_names().iter().any(|name| {
             RepoPath::parse(&format!("{dir}/{name}"))
                 .is_some_and(|path| snapshot.live_files.contains(&path))
         })

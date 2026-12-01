@@ -412,3 +412,16 @@ fn excluded_documents_are_not_checked() {
         1
     );
 }
+
+#[test]
+fn tutorials_that_show_their_own_manifest_are_not_checked() {
+    let source = "```just\nhello:\n  echo hi\n```\n\n```console\n$ just hello\n```\n\n\
+                  ```make\nall:\n```\n\n```sh\nmake all\n```\n\n\
+                  ```json\n{\"scripts\": {\"dev\": \"vite\"}}\n```\n\n`npm run dev`\n\n\
+                  ```toml\n[[bin]]\nname = \"demo\"\n```\n\n`cargo run --bin demo`\n";
+    let files = [PACKAGE, MAKEFILE, JUSTFILE, CARGO, ("src/main.rs", "")];
+    assert_eq!(run(&files, source), []);
+    let unrelated = "```json\n{\"compilerOptions\": {}}\n```\n\n```toml\n[dependencies]\n```\n\n\
+                     `npm run dev` `cargo run --bin demo`\n";
+    assert_eq!(run(&files, unrelated).len(), 2);
+}
