@@ -114,15 +114,9 @@ fn boolean_options_do_not_hide_the_script() {
 
 #[test]
 fn yarn_and_bun_may_run_dependency_binaries_and_files() {
-    let files = [
-        PACKAGE,
-        ("pnpm-workspace.yaml", "packages: []\n"),
-        ("serve.ts", ""),
-    ];
-    let source = sh(
-        "yarn run eslint\nyarn run biome\nyarn run docs:dev\nbun run eslint\n\
-                     bun run src/index.ts\nbun run index.tsx\nbun run serve\nnpm run eslint",
-    );
+    let files = [PACKAGE, ("serve.ts", "")];
+    let source = sh("yarn run eslint\nyarn run biome\nbun run eslint\n\
+                     bun run src/index.ts\nbun run index.tsx\nbun run serve\nnpm run eslint");
     assert_eq!(
         messages(&run(&files, &source)),
         ["command `npm run eslint` is not defined in `package.json`"]
@@ -469,5 +463,18 @@ fn the_runners_own_repository_is_not_checked_for_that_runner() {
     assert_eq!(
         run(&files, &sh("just hello\ncargo run --bin gone")).len(),
         1
+    );
+}
+
+#[test]
+fn scripts_and_binaries_of_any_package_in_the_repository_are_not_reported() {
+    let member = (
+        "packages/a/package.json",
+        r#"{"scripts": {"lintfix": "eslint --fix"}, "devDependencies": {"tsx": "4"}}"#,
+    );
+    let source = sh("yarn run lintfix\nnpm run lintfix\nyarn run tsx\nnpm run gone");
+    assert_eq!(
+        messages(&run(&[PACKAGE, member], &source)),
+        ["command `npm run gone` is not defined in `package.json`"]
     );
 }

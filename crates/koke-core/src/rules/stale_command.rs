@@ -6,8 +6,9 @@
 //! may point the tool at another directory or file, or that the tool may resolve some other way,
 //! is skipped:
 //!
-//! - `npm run`, `pnpm run`, `yarn run`, and `bun run`: scripts in `package.json`. `yarn run` and
-//!   `bun run` also run dependency binaries, so names of dependencies are never reported.
+//! - `npm run`, `pnpm run`, `yarn run`, and `bun run`: scripts in the root `package.json`, or in
+//!   any other `package.json`, since monorepo documentation describes its packages' scripts too.
+//!   `yarn run` and `bun run` also run dependency binaries, so dependency names are skipped.
 //! - `make`: explicit targets of the root Makefile, unless it uses `include`, pattern rules,
 //!   `.DEFAULT`, or `$`-expanded rules.
 //! - `just`: recipes and aliases of the root justfile, unless it uses `import` or `mod`.
@@ -469,6 +470,7 @@ fn check_invocation(
         Runner::Npm | Runner::Pnpm | Runner::Yarn | Runner::Bun => {
             let package = manifests.package_json.as_ref()?;
             if package.scripts.contains(name)
+                || package.nested_scripts.contains(name)
                 || is_builtin_script(runner, name, snapshot)
                 || runs_other_than_scripts(runner, name, package, snapshot)
             {
@@ -565,8 +567,7 @@ fn is_builtin_script(runner: Runner, name: &str, snapshot: &RepositorySnapshot) 
     }
 }
 
-/// `yarn run` and `bun run` fall back to dependency binaries, and `bun run` to files. Yarn
-/// workspaces also share scripts whose names contain `:`.
+/// `yarn run` and `bun run` fall back to dependency binaries, and `bun run` to files.
 fn runs_other_than_scripts(
     runner: Runner,
     name: &str,
@@ -574,9 +575,7 @@ fn runs_other_than_scripts(
     snapshot: &RepositorySnapshot,
 ) -> bool {
     match runner {
-        Runner::Yarn => {
-            package.dependencies.contains(name) || (package.has_workspaces && name.contains(':'))
-        }
+        Runner::Yarn => package.dependencies.contains(name),
         Runner::Bun => {
             package.dependencies.contains(name)
                 || name.contains('/')

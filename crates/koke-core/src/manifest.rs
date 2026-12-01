@@ -39,8 +39,12 @@ pub struct PackageJsonManifest {
     /// The package's `name`.
     pub name: Option<String>,
     pub scripts: BTreeSet<String>,
-    /// Names of every dependency, with and without its `@scope/`, and of each scope. `yarn run`
-    /// and `bun run` also run binaries from dependencies, which are often named after them.
+    /// Scripts of every other `package.json` in the repository. Documentation at the root of a
+    /// monorepo often describes scripts that its packages define.
+    pub nested_scripts: BTreeSet<String>,
+    /// Names of the dependencies of every `package.json` in the repository, with and without
+    /// their `@scope/`, and of each scope. `yarn run` and `bun run` also run binaries from
+    /// dependencies, which are often named after them.
     pub dependencies: BTreeSet<String>,
     /// `workspaces` is set, or `pnpm-workspace.yaml` exists.
     pub has_workspaces: bool,
@@ -77,7 +81,7 @@ pub struct CargoManifest {
 
 impl ManifestIndex {
     /// Files whose contents [`ManifestIndex::build`] reads: the root manifests and every
-    /// `Cargo.toml`.
+    /// `package.json` and `Cargo.toml`.
     pub fn source_files(live_files: &BTreeSet<RepoPath>) -> impl Iterator<Item = &RepoPath> {
         live_files.iter().filter(|path| match path.parent() {
             None => {
@@ -87,7 +91,7 @@ impl ManifestIndex {
                     || MAKEFILE_NAMES.contains(&name)
                     || JUSTFILE_NAMES.contains(&name)
             }
-            Some(_) => path.file_name() == CARGO_TOML,
+            Some(_) => matches!(path.file_name(), CARGO_TOML | PACKAGE_JSON),
         })
     }
 
@@ -105,8 +109,17 @@ impl ManifestIndex {
         let has_pnpm_workspace = root_file(&[PNPM_WORKSPACE]).is_some();
         Self {
             package_json: root_file(&[PACKAGE_JSON]).and_then(|path| {
-                let source = source(&path)?;
-                parse_package_json(path, source, has_pnpm_workspace)
+                let root_source = source(&path)?;
+                let mut package = parse_package_json(path, root_source, has_pnpm_workspace)?;
+                let nested = live_files
+                    .iter()
+                    .filter(|file| file.parent().is_some() && file.file_name() == PACKAGE_JSON)
+                    .filter_map(|file| parse_package_json(file.clone(), source(file)?, false));
+                for member in nested {
+                    package.nested_scripts.extend(member.scripts);
+                    package.dependencies.extend(member.dependencies);
+                }
+                Some(package)
             }),
             makefile: root_file(&MAKEFILE_NAMES).map(|path| match source(&path) {
                 Some(source) => parse_makefile(path, source),
@@ -166,6 +179,7 @@ pub fn parse_package_json(
     }
     Some(PackageJsonManifest {
         path,
+        nested_scripts: BTreeSet::new(),
         name: root
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -828,7 +842,8 @@ mod tests {
                 "Justfile",
                 "Makefile",
                 "package.json",
-                "sub/Cargo.toml"
+                "sub/Cargo.toml",
+                "sub/package.json"
             ]
         );
         let index = ManifestIndex::build(&live, &sources);
@@ -842,6 +857,23 @@ mod tests {
         assert_eq!(justfile.path, path("Justfile"));
         assert_eq!(names(&justfile.recipes), ["lint"]);
         assert_eq!(names(&index.cargo_toml.unwrap().bins), ["root", "sub"]);
+    }
+
+    #[test]
+    fn index_collects_scripts_and_dependencies_of_every_package() {
+        let live = files(&["package.json", "web/package.json", "bad/package.json"]);
+        let sources = sources(&[
+            ("package.json", r#"{"scripts": {"dev": "vite"}}"#),
+            (
+                "web/package.json",
+                r#"{"scripts": {"serve": "x"}, "dependencies": {"tsx": "4"}}"#,
+            ),
+            ("bad/package.json", "{"),
+        ]);
+        let package = ManifestIndex::build(&live, &sources).package_json.unwrap();
+        assert_eq!(names(&package.scripts), ["dev"]);
+        assert_eq!(names(&package.nested_scripts), ["serve"]);
+        assert_eq!(names(&package.dependencies), ["tsx"]);
     }
 
     #[test]
