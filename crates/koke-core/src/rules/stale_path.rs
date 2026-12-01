@@ -2,9 +2,10 @@
 //!
 //! Precision comes first. A code span is reported only when it reads as one path, nothing live
 //! matches it, and Git history records the rename or deletion of exactly that path. Paths with
-//! no history, such as `path/to/file.ts`, are never reported, and neither are bare file names
-//! such as `requirements.txt` or `.env`, which usually name a kind of file rather than this
-//! repository's copy. Write `./name` or `/name` to make a bare name a path.
+//! no history, such as `path/to/file.ts`, are never reported. Neither are bare file names such
+//! as `requirements.txt` or `.env`, nor paths in a hidden directory such as `.cargo/config`:
+//! documentation usually means the kind of file every project has, not this repository's copy.
+//! Write `./name` or `/name` to make such a token a path.
 
 use crate::config::Config;
 use crate::git::PathHistory;
@@ -107,7 +108,8 @@ struct PathToken<'a> {
 /// What a token's path is relative to, as its spelling says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
-    /// `src/lib.rs`: the repository root, else the document's directory. Always has a `/`.
+    /// `src/lib.rs`: the repository root, else the document's directory. Always has a `/` and
+    /// never starts with `.`.
     Unprefixed,
     /// `/src/lib.rs`: the repository root.
     Slash,
@@ -123,8 +125,9 @@ enum Base {
 }
 
 impl<'a> PathToken<'a> {
-    /// Returns `None` unless `text` is one literal path with a `/`: no whitespace, scheme, glob,
-    /// template, or trailing `/`.
+    /// Returns `None` unless `text` is one literal path: no whitespace, scheme, glob, template,
+    /// or trailing `/`. Without a `/`, `./`, or `../` prefix it needs a `/` and must not start in
+    /// a hidden directory.
     fn parse(text: &'a str) -> Option<Self> {
         if text.contains(char::is_whitespace) {
             return None;
@@ -142,7 +145,7 @@ impl<'a> PathToken<'a> {
             Anchor::Slash
         } else if path.starts_with("./") || path.starts_with("../") {
             Anchor::Dot
-        } else if path.contains('/') {
+        } else if path.contains('/') && !path.starts_with('.') {
             Anchor::Unprefixed
         } else {
             return None;
@@ -456,6 +459,20 @@ mod tests {
         assert_eq!(
             messages(&diagnostics),
             ["path `requirements.txt` was deleted"]
+        );
+    }
+
+    #[test]
+    fn hidden_directories_are_reported_only_when_anchored() {
+        let history = [
+            (".cargo/config", renamed(".cargo/config.toml")),
+            (".github/workflows/ci.yml", deleted()),
+        ];
+        let source = "`.cargo/config` `.github/workflows/ci.yml` `/.github/workflows/ci.yml`\n";
+        let diagnostics = check_file("README.md", source, &[".cargo/config.toml"], &history);
+        assert_eq!(
+            messages(&diagnostics),
+            ["path `.github/workflows/ci.yml` was deleted"]
         );
     }
 
