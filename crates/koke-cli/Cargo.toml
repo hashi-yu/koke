@@ -11,7 +11,12 @@ name = "koke"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 koke-core.workspace = true
+serde_json = "1.0.154"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
