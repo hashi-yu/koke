@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -179,6 +180,428 @@ pub fn load_git_history(
     let ignored = ignored_paths(root, history.0.keys())?;
     history.0.retain(|path, _| !ignored.contains(path));
     Ok((state, history))
+}
+
+/// File names of the env templates whose history `stale-env` reads, such as `.env.example`.
+pub const ENV_TEMPLATE_NAMES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+/// The commit that removed an environment variable from an env template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedEnvKey {
+    /// The template's current path. `git log --follow` reads its history across renames.
+    pub env_file: RepoPath,
+    pub commit: String,
+}
+
+type StaleLinesByLine = BTreeMap<usize, BTreeSet<String>>;
+type StaleLinesByDoc = BTreeMap<RepoPath, StaleLinesByLine>;
+
+const GIT_BINARY_SNIFF_BYTES: u64 = 8000;
+
+/// Environment variables that Git history shows were removed from an env template, that no live
+/// env template defines, even in a comment, and that no live file other than Markdown names,
+/// together with the Markdown lines that name them and that Git blame dates before the removal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvKeyHistory {
+    removed: BTreeMap<String, RemovedEnvKey>,
+    stale_lines: StaleLinesByDoc,
+}
+
+impl EnvKeyHistory {
+    #[must_use]
+    pub fn new(removed: BTreeMap<String, RemovedEnvKey>, stale_lines: StaleLinesByDoc) -> Self {
+        Self {
+            removed,
+            stale_lines,
+        }
+    }
+
+    /// Returns where and when `key` was removed, if history records it.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&RemovedEnvKey> {
+        self.removed.get(key)
+    }
+
+    /// Returns whether no document line names a key that was removed after the line was written.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stale_lines.is_empty()
+    }
+
+    /// Returns whether one of `lines` of `doc` names `key` and was last changed before `key`
+    /// was removed.
+    #[must_use]
+    pub fn predates_removal(
+        &self,
+        doc: &RepoPath,
+        lines: RangeInclusive<usize>,
+        key: &str,
+    ) -> bool {
+        self.stale_lines
+            .get(doc)
+            .is_some_and(|stale| stale.range(lines).any(|(_, keys)| keys.contains(key)))
+    }
+}
+
+/// Whether `name` is specific enough to be an environment variable koke checks: upper-case
+/// ASCII letters, digits, and `_`, starting with a letter, at least three characters, and with
+/// at least one `_`. Single words such as `PORT` or `DEBUG` mean too many other things.
+#[must_use]
+pub fn is_env_key(name: &str) -> bool {
+    is_env_key_bytes(name.as_bytes())
+}
+
+fn is_env_key_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0].is_ascii_uppercase()
+        && bytes.contains(&b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn env_line_key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix('#').map_or(line, str::trim_start);
+    let line = line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+        .map_or(line, str::trim_start);
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim_end();
+    is_env_key(key).then_some(key)
+}
+
+/// Every key that an env template defines, commented out or not.
+#[must_use]
+pub fn parse_env_keys(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(env_line_key)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parses `git log --follow --patch -U0 --no-color --format='COMMIT %H' -- <env_file>` output,
+/// newest commit first, into the keys each commit removed.
+///
+/// A key counts as removed when a commit deletes a line that defines it and adds none, so
+/// editing a value or commenting a key out is not a removal. Keys in `live_keys` are skipped,
+/// and the newest removal wins.
+#[must_use]
+pub fn parse_env_history_patch(
+    env_file: &RepoPath,
+    bytes: &[u8],
+    live_keys: &BTreeSet<String>,
+) -> BTreeMap<String, RemovedEnvKey> {
+    let mut removed_keys = BTreeMap::new();
+    let mut record = |commit: Option<String>, removed: BTreeSet<String>, added: &BTreeSet<_>| {
+        let Some(commit) = commit else { return };
+        for key in removed.difference(added) {
+            if !live_keys.contains(key) {
+                removed_keys
+                    .entry(key.clone())
+                    .or_insert_with(|| RemovedEnvKey {
+                        env_file: env_file.clone(),
+                        commit: commit.clone(),
+                    });
+            }
+        }
+    };
+
+    let mut commit = None;
+    let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
+    let mut in_hunk = false;
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        if let Some(hash) = line.strip_prefix("COMMIT ") {
+            record(commit.take(), std::mem::take(&mut removed), &added);
+            added.clear();
+            commit = Some(hash.trim().to_owned());
+            in_hunk = false;
+        } else if line.starts_with("diff ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            let (set, content) = match line.split_at_checked(1) {
+                Some(("-", content)) => (&mut removed, content),
+                Some(("+", content)) => (&mut added, content),
+                _ => continue,
+            };
+            set.extend(env_line_key(content).map(str::to_owned));
+        }
+    }
+    record(commit, removed, &added);
+    removed_keys
+}
+
+/// Reads which keys every live env template lost over its Git history, then the lines of
+/// `documents` that name one of them and that `git blame` dates before its removal.
+///
+/// A key that one of `other_files` still names is dropped first, such as one that code reads with
+/// a default or that moved to a schema or compose file. The snapshot passes every live file
+/// except Markdown as `other_files`, and the Markdown files that `stale-env` checks as
+/// `documents`.
+///
+/// Returns empty history without running Git when there is no repository or no env template.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Git`] when a history query fails.
+pub fn load_env_history<'a>(
+    root: &Path,
+    history_state: HistoryState,
+    env_files: &[RepoPath],
+    other_files: impl IntoIterator<Item = &'a RepoPath>,
+    documents: impl IntoIterator<Item = &'a RepoPath>,
+) -> Result<EnvKeyHistory, LoadError> {
+    let has_commits = || {
+        git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])
+            .is_ok_and(|output| output.status.success())
+    };
+    if history_state == HistoryState::NoGit || env_files.is_empty() || !has_commits() {
+        return Ok(EnvKeyHistory::default());
+    }
+    let mut live_keys = BTreeSet::new();
+    for path in env_files {
+        let full = root.join(path.as_str());
+        match fs::read_to_string(&full) {
+            Ok(source) => live_keys.extend(parse_env_keys(&source)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(EnvKeyHistory::default());
+            }
+            Err(source) => return Err(LoadError::Io { path: full, source }),
+        }
+    }
+    let log = |env_file: &RepoPath| {
+        git_stdout(
+            root,
+            &[
+                "--literal-pathspecs",
+                "log",
+                "--follow",
+                "--patch",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--format=COMMIT %H",
+                "--",
+                env_file.as_str(),
+            ],
+        )
+    };
+    let batch = std::thread::available_parallelism().map_or(4, usize::from);
+    let mut history = BTreeMap::new();
+    for files in env_files.chunks(batch) {
+        let logs: Vec<Result<Vec<u8>, LoadError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .iter()
+                .map(|env_file| scope.spawn(move || log(env_file)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for (env_file, log) in files.iter().zip(logs) {
+            for (key, removal) in parse_env_history_patch(env_file, &log?, &live_keys) {
+                history.entry(key).or_insert(removal);
+            }
+        }
+    }
+    if history.is_empty() {
+        return Ok(EnvKeyHistory::default());
+    }
+    let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
+    let named = named_in_files(root, &other_files, &history);
+    history.retain(|key, _| !named.contains(key));
+    if history.is_empty() {
+        return Ok(EnvKeyHistory::default());
+    }
+    let stale_lines = stale_lines(root, &history, documents);
+    Ok(EnvKeyHistory::new(history, stale_lines))
+}
+
+fn stale_lines<'a>(
+    root: &Path,
+    history: &BTreeMap<String, RemovedEnvKey>,
+    documents: impl IntoIterator<Item = &'a RepoPath>,
+) -> StaleLinesByDoc {
+    let mut ancestry_cache: BTreeMap<(String, String), Ancestry> = BTreeMap::new();
+    let mut stale = BTreeMap::new();
+    for doc in documents {
+        let Ok(source) = fs::read_to_string(root.join(doc.as_str())) else {
+            continue;
+        };
+        let mentions: BTreeMap<usize, BTreeSet<&str>> = source
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let keys = ascii_identifiers(line)
+                    .map(|(_, word)| word)
+                    .filter(|word| history.contains_key(*word));
+                (index + 1, keys.collect::<BTreeSet<_>>())
+            })
+            .filter(|(_, keys)| !keys.is_empty())
+            .collect();
+        if mentions.is_empty() {
+            continue;
+        }
+        let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
+        args.extend(mentions.keys().map(|line| format!("-L{line},{line}")));
+        args.extend(["--".to_owned(), doc.as_str().to_owned()]);
+        let Ok(output) = git_command(root).args(&args).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let blamed = parse_blame_porcelain(&output.stdout);
+        let mut doc_stale: StaleLinesByLine = BTreeMap::new();
+        for (line, keys) in mentions {
+            let Some(line_commit) = blamed.get(&line).filter(|c| !is_null_commit(c)) else {
+                continue;
+            };
+            for key in keys {
+                let removal = history[key].commit.clone();
+                if line_commit == &removal {
+                    continue;
+                }
+                let relation = *ancestry_cache
+                    .entry((line_commit.clone(), removal.clone()))
+                    .or_insert_with(|| ancestry(root, line_commit, &removal));
+                if relation == Ancestry::Ancestor {
+                    doc_stale.entry(line).or_default().insert(key.to_owned());
+                }
+            }
+        }
+        if !doc_stale.is_empty() {
+            stale.insert(doc.clone(), doc_stale);
+        }
+    }
+    stale
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ancestry {
+    Ancestor,
+    NotAncestor,
+    Unknown,
+}
+
+fn ancestry(root: &Path, ancestor: &str, commit: &str) -> Ancestry {
+    let Ok(output) = git(root, &["merge-base", "--is-ancestor", ancestor, commit]) else {
+        return Ancestry::Unknown;
+    };
+    match output.status.code() {
+        Some(0) => Ancestry::Ancestor,
+        Some(1) => Ancestry::NotAncestor,
+        _ => Ancestry::Unknown,
+    }
+}
+
+/// The hash `git blame` gives lines that are not committed yet.
+fn is_null_commit(commit: &str) -> bool {
+    commit.bytes().all(|byte| byte == b'0')
+}
+
+/// Parses `git blame --porcelain` output into the commit that last changed each one-based line.
+#[must_use]
+pub fn parse_blame_porcelain(bytes: &[u8]) -> BTreeMap<usize, String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| !line.starts_with('\t'))
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let commit = fields.next()?;
+            let is_hash = commit.len() >= 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+            let final_line = fields.nth(1)?.parse().ok()?;
+            is_hash.then(|| (final_line, commit.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn ascii_identifiers(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at + bytes[at..].iter().position(is_word)?;
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| !is_word(byte))
+            .map_or(bytes.len(), |length| start + length);
+        at = end;
+        Some((start..end, &text[start..end]))
+    })
+}
+
+fn named_in_files(
+    root: &Path,
+    files: &[&RepoPath],
+    keys: &BTreeMap<String, RemovedEnvKey>,
+) -> BTreeSet<String> {
+    let named_in = |file: &RepoPath| -> BTreeSet<String> {
+        let Some(bytes) = read_text(&root.join(file.as_str())) else {
+            return BTreeSet::new();
+        };
+        bytes
+            .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+            .filter(|word| is_env_key_bytes(word))
+            .filter_map(|word| std::str::from_utf8(word).ok())
+            .filter(|word| keys.contains_key(*word))
+            .map(str::to_owned)
+            .collect()
+    };
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let chunk = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|files| scope.spawn(move || files.iter().flat_map(|f| named_in(f)).collect()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(
+                |handle: std::thread::ScopedJoinHandle<'_, BTreeSet<String>>| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                },
+            )
+            .collect()
+    })
+}
+
+fn read_text(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(GIT_BINARY_SNIFF_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The live env templates, in path order.
+#[must_use]
+pub fn env_template_files(live_files: &BTreeSet<RepoPath>) -> Vec<RepoPath> {
+    live_files
+        .iter()
+        .filter(|path| ENV_TEMPLATE_NAMES.contains(&path.file_name()))
+        .cloned()
+        .collect()
 }
 
 /// Ancestor directories of `paths` that are symlinks on disk.
@@ -403,5 +826,180 @@ mod tests {
         let history = parse_name_status_z(&bytes, &live(&[]));
         let expected: GitPathHistory = [(path("old.md"), deleted("c1"))].into_iter().collect();
         assert_eq!(history, expected);
+    }
+
+    fn keys(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|&key| key.to_owned()).collect()
+    }
+
+    fn removed_in(env_file: &str, commit: &str) -> RemovedEnvKey {
+        RemovedEnvKey {
+            env_file: path(env_file),
+            commit: commit.to_owned(),
+        }
+    }
+
+    fn patch(commits: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut out = String::new();
+        for (hash, lines) in commits {
+            out.push_str("COMMIT ");
+            out.push_str(hash);
+            out.push_str(
+                "\n\ndiff --git a/.env.example b/.env.example\n\
+                 --- a/.env.example\n+++ b/.env.example\n@@ -1 +1 @@\n",
+            );
+            for line in *lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.into_bytes()
+    }
+
+    #[test]
+    fn parse_env_keys_reads_active_exported_and_commented_keys() {
+        let source = "# Database\nDATABASE_URL=postgres://localhost\n\
+                      export API_TOKEN=\"a=b\"\n  # SENTRY_DSN=\n#export OPT_FLAG=1\n\
+                      #  SPACED_KEY = 1\nWIN_KEY=1\r\n\
+                      PORT=3000\nDEBUG=true\nX_=1\nlower_key=1\nMixed_Key=1\n\
+                      # Set NOT_A_KEY to configure\nexport=1\nexportFOO_BAR=1\n";
+        assert_eq!(
+            parse_env_keys(source),
+            keys(&[
+                "API_TOKEN",
+                "DATABASE_URL",
+                "OPT_FLAG",
+                "SENTRY_DSN",
+                "SPACED_KEY",
+                "WIN_KEY",
+            ])
+        );
+    }
+
+    #[test]
+    fn env_history_parses_real_git_output() {
+        let bytes = b"COMMIT 4d203aacc326d77c4a6023ee9789084560364920\n\n\
+            diff --git a/.env.template b/.env.template\nindex 6323006..fa03558 100644\n\
+            --- a/.env.template\n+++ b/.env.template\n@@ -1,0 +2 @@ A_KEY=9\n+NEW_KEY=1\n\
+            COMMIT 6244c0afd4d60970f7d1a129bff814317c3c2ee0\n\n\
+            diff --git a/.env.example b/.env.template\nsimilarity index 100%\n\
+            rename from .env.example\nrename to .env.template\n\
+            COMMIT 958ed3577c0e45960d811e5272ef9d7173f9aab6\n\n\
+            diff --git a/.env.example b/.env.example\nindex e7bdbaf..6323006 100644\n\
+            --- a/.env.example\n+++ b/.env.example\n@@ -1,3 +1 @@\n\
+            -A_KEY=1\n-OLD_KEY=2\n-# OPT_KEY=3\n+A_KEY=9\n\
+            COMMIT 8b12b5ecc95b9d8744f77d098e0bb94dfe0357ea\n\n\
+            diff --git a/.env.example b/.env.example\nnew file mode 100644\n\
+            index 0000000..e7bdbaf\n--- /dev/null\n+++ b/.env.example\n@@ -0,0 +1,3 @@\n\
+            +A_KEY=1\n+OLD_KEY=2\n+# OPT_KEY=3\n";
+        let env_file = path(".env.template");
+        let removed = parse_env_history_patch(&env_file, bytes, &keys(&["A_KEY", "NEW_KEY"]));
+        let commit = "958ed3577c0e45960d811e5272ef9d7173f9aab6";
+        assert_eq!(
+            removed,
+            BTreeMap::from([
+                ("OLD_KEY".to_owned(), removed_in(".env.template", commit)),
+                ("OPT_KEY".to_owned(), removed_in(".env.template", commit)),
+            ])
+        );
+    }
+
+    #[test]
+    fn value_edits_and_commenting_out_are_not_removals() {
+        let bytes = patch(&[
+            ("c3", &["-API_URL=http://a", "+API_URL=http://b"]),
+            ("c2", &["-SENTRY_DSN=x", "+# SENTRY_DSN=x"]),
+            ("c1", &["-# EXPORT_ME=1", "+export EXPORT_ME=1"]),
+        ]);
+        let removed = parse_env_history_patch(&path(".env.example"), &bytes, &keys(&[]));
+        assert_eq!(removed, BTreeMap::new());
+    }
+
+    #[test]
+    fn live_keys_and_diff_headers_are_never_removals() {
+        let bytes = b"COMMIT c2\n\ndiff --git a/.env.example b/.env.example\n\
+            --- a/OLD_HEADER=1\n+++ b/.env.example\n@@ -1,2 +0,0 @@\n-BACK_AGAIN=1\n-GONE_KEY=1\n";
+        let removed = parse_env_history_patch(&path(".env.example"), bytes, &keys(&["BACK_AGAIN"]));
+        assert_eq!(
+            removed.keys().collect::<Vec<_>>(),
+            ["GONE_KEY"],
+            "a key re-added later or defined in another live template is not reported"
+        );
+    }
+
+    #[test]
+    fn newest_removal_wins() {
+        let bytes = patch(&[
+            ("c4", &["-OLD_KEY=2"]),
+            ("c3", &["+OLD_KEY=2"]),
+            ("c2", &["-OLD_KEY=1"]),
+        ]);
+        let removed = parse_env_history_patch(&path("app/.env.sample"), &bytes, &keys(&[]));
+        assert_eq!(
+            removed,
+            BTreeMap::from([("OLD_KEY".to_owned(), removed_in("app/.env.sample", "c4"))])
+        );
+    }
+
+    #[test]
+    fn env_template_files_match_by_file_name() {
+        let files = live(&[
+            ".env.example",
+            "api/.env.sample",
+            "web/.env.template",
+            ".env",
+            ".env.local.example",
+            "docs/env.example",
+        ]);
+        let found: Vec<_> = env_template_files(&files)
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            found,
+            [".env.example", "api/.env.sample", "web/.env.template"]
+        );
+    }
+
+    #[test]
+    fn named_in_files_matches_whole_words_in_text_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.ts"), "process.env.OLD_KEY ?? MY_GONE_KEY_V2").unwrap();
+        let mut binary = b"\0".to_vec();
+        binary.extend_from_slice(b" BINARY_KEY");
+        fs::write(root.join("b.bin"), binary).unwrap();
+        let removed: BTreeMap<String, RemovedEnvKey> = ["OLD_KEY", "GONE_KEY", "BINARY_KEY"]
+            .into_iter()
+            .map(|key| (key.to_owned(), removed_in(".env.example", "c1")))
+            .collect();
+        let files = [path("a.ts"), path("b.bin"), path("missing.ts")];
+        let files: Vec<&RepoPath> = files.iter().collect();
+        assert_eq!(named_in_files(root, &files, &removed), keys(&["OLD_KEY"]));
+    }
+
+    #[test]
+    fn parses_real_blame_porcelain_output() {
+        let bytes = b"ae8aeefa2fd4b97fe93a49294af6992b879d0931 1 1 1\nauthor a\n\
+            author-mail <a@b>\nauthor-time 1796145497\nauthor-tz +0900\ncommitter a\n\
+            committer-mail <a@b>\ncommitter-time 1796145497\ncommitter-tz +0900\nsummary one\n\
+            boundary\nfilename README.md\n\tone OLD_KEY\n\
+            0000000000000000000000000000000000000000 3 3 1\nauthor Not Committed Yet\n\
+            author-mail <not.committed.yet>\nauthor-time 1796145497\nauthor-tz +0900\n\
+            committer Not Committed Yet\ncommitter-mail <not.committed.yet>\n\
+            committer-time 1796145497\ncommitter-tz +0900\n\
+            summary Version of README.md from README.md\n\
+            previous 2b0f0210692cc3e7808e7fa1df03fbffead5b886 README.md\n\
+            filename README.md\n\tthree OLD_KEY dirty\n";
+        let blamed = parse_blame_porcelain(bytes);
+        assert_eq!(
+            blamed,
+            BTreeMap::from([
+                (1, "ae8aeefa2fd4b97fe93a49294af6992b879d0931".to_owned()),
+                (3, "0000000000000000000000000000000000000000".to_owned()),
+            ])
+        );
+        assert!(is_null_commit(&blamed[&3]));
+        assert!(!is_null_commit(&blamed[&1]));
     }
 }

@@ -9,10 +9,12 @@ use ignore::WalkBuilder;
 
 use crate::LoadError;
 use crate::config::Config;
-use crate::git::{GitPathHistory, load_git_history};
+use crate::git::{
+    EnvKeyHistory, GitPathHistory, env_template_files, load_env_history, load_git_history,
+};
 use crate::manifest::ManifestIndex;
 use crate::markdown::{ParsedDocument, parse_markdown};
-use crate::types::{HistoryState, RepoPath};
+use crate::types::{HistoryState, RepoPath, RuleId};
 
 /// Live files, parsed Markdown, manifests, and Git history, loaded once before analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,16 +28,19 @@ pub struct RepositorySnapshot {
     pub manifests: ManifestIndex,
     pub history_state: HistoryState,
     pub git_paths: GitPathHistory,
+    /// Keys removed from env templates such as `.env.example`, and the document lines that
+    /// still name them. Empty when `stale-env` is off.
+    pub git_env_keys: EnvKeyHistory,
 }
 
 /// Walks `root` (honoring `.gitignore`, skipping `.git`), parses Markdown and manifests, and reads
-/// Git history.
+/// Git history of paths and env templates.
 ///
 /// # Errors
 ///
 /// Returns [`LoadError`] when `root` is not a readable directory, a file cannot be read, or a
 /// Git query fails.
-pub fn load_snapshot(root: &Path, _config: &Config) -> Result<RepositorySnapshot, LoadError> {
+pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot, LoadError> {
     let io_error = |source: io::Error| LoadError::Io {
         path: root.to_path_buf(),
         source,
@@ -88,6 +93,19 @@ pub fn load_snapshot(root: &Path, _config: &Config) -> Result<RepositorySnapshot
         .collect();
     let manifests = ManifestIndex::build(&live_files, &manifest_sources);
     let (history_state, git_paths) = load_git_history(root, &live_files)?;
+    let git_env_keys = if config.is_enabled(RuleId::StaleEnv) {
+        load_env_history(
+            root,
+            history_state,
+            &env_template_files(&live_files),
+            live_files.iter().filter(|path| !is_markdown(path)),
+            documents.keys().filter(|path| {
+                !config.is_document_excluded(path) && !config.is_stale_env_excluded(path)
+            }),
+        )?
+    } else {
+        EnvKeyHistory::default()
+    };
     Ok(RepositorySnapshot {
         live_files,
         live_dirs,
@@ -95,6 +113,7 @@ pub fn load_snapshot(root: &Path, _config: &Config) -> Result<RepositorySnapshot
         manifests,
         history_state,
         git_paths,
+        git_env_keys,
     })
 }
 

@@ -21,8 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check Markdown files for broken links, heading anchors, stale file paths, and commands
-    /// that the repository's manifests no longer define.
+    /// Check Markdown files for broken links, heading anchors, stale file paths, commands that
+    /// the repository's manifests no longer define, and environment variables removed from env
+    /// templates such as `.env.example`.
     ///
     /// Exits 0 when no problems are found, 1 when problems are found, and 2 on errors.
     Check {
@@ -134,6 +135,9 @@ fn write_diagnostic(out: &mut impl Write, root: &Path, diagnostic: &Diagnostic) 
         }
         (Evidence::PathDeleted { commit, .. }, _) => {
             writeln!(out, "  = deleted in {}", short_sha(commit))
+        }
+        (Evidence::EnvKeyRemoved { commit, .. }, _) => {
+            writeln!(out, "  = removed in {}", short_sha(commit))
         }
         _ => Ok(()),
     }
