@@ -3,6 +3,27 @@
 //! Designed to stay decoupled from CLI/LSP transport so both `koke-cli` and
 //! future `koke-lsp` share the exact same indexing, rules, and diagnostics.
 
+use std::io;
+use std::path::PathBuf;
+
+pub mod config;
+pub mod git;
+pub mod markdown;
+pub mod rules;
+pub mod snapshot;
+pub mod types;
+
+/// Failure to read the repository at the loader boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("cannot read {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("cannot walk repository: {0}")]
+    Walk(#[from] ignore::Error),
+    #[error("`git {command}` failed: {detail}")]
+    Git { command: String, detail: String },
+}
+
 /// Returns the crate version.
 #[must_use]
 pub const fn version() -> &'static str {

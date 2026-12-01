@@ -10,6 +10,18 @@ High-precision Markdown documentation rot checker — CLI + LSP.
 - **Multi-language & lightweight**: Works across polyglot repositories without invoking heavy language compilers.
 - **LSP-ready core**: Analysis engine (`koke-core`) is decoupled from CLI I/O (`koke-cli`) to power future Language Server integration (`koke-lsp`).
 
+## Usage
+
+```bash
+koke check [PATH] [--format human|json]
+```
+
+`koke check` verifies relative links, images, and `#heading` anchors in every Markdown file under `PATH` (default `.`). When Git history shows that a target was renamed or deleted, the report names the commit and, for renames, the replacement path.
+
+- Exit codes: `0` no problems, `1` problems found, `2` usage or I/O error.
+- Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link -->`.
+- In a shallow clone, koke warns that rename and deletion evidence may be incomplete. Fetch full history (`fetch-depth: 0` in `actions/checkout`) in CI.
+
 ## Workspace Layout
 
 - `crates/koke-core` — Pure analysis engine, repository indexers, rules, and diagnostics
