@@ -2,7 +2,9 @@
 //!
 //! Precision comes first. A code span is reported only when it reads as one path, nothing live
 //! matches it, and Git history records the rename or deletion of exactly that path. Paths with
-//! no history, such as `path/to/file.ts`, are never reported.
+//! no history, such as `path/to/file.ts`, are never reported, and neither are bare file names
+//! such as `requirements.txt` or `.env`, which usually name a kind of file rather than this
+//! repository's copy. Write `./name` or `/name` to make a bare name a path.
 
 use crate::config::Config;
 use crate::git::PathHistory;
@@ -105,7 +107,7 @@ struct PathToken<'a> {
 /// What a token's path is relative to, as its spelling says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Anchor {
-    /// `src/lib.rs`: the repository root, else the document's directory.
+    /// `src/lib.rs`: the repository root, else the document's directory. Always has a `/`.
     Unprefixed,
     /// `/src/lib.rs`: the repository root.
     Slash,
@@ -121,8 +123,8 @@ enum Base {
 }
 
 impl<'a> PathToken<'a> {
-    /// Returns `None` unless `text` is one literal path: no whitespace, scheme, glob, template,
-    /// or trailing `/`, and a bare name must have an extension so words like `build` are skipped.
+    /// Returns `None` unless `text` is one literal path with a `/`: no whitespace, scheme, glob,
+    /// template, or trailing `/`.
     fn parse(text: &'a str) -> Option<Self> {
         if text.contains(char::is_whitespace) {
             return None;
@@ -133,7 +135,6 @@ impl<'a> PathToken<'a> {
             || path.contains("//")
             || path.contains(NON_PATH_CHARS)
             || is_placeholder(path)
-            || !(path.contains('/') || path.contains('.'))
         {
             return None;
         }
@@ -141,8 +142,10 @@ impl<'a> PathToken<'a> {
             Anchor::Slash
         } else if path.starts_with("./") || path.starts_with("../") {
             Anchor::Dot
-        } else {
+        } else if path.contains('/') {
             Anchor::Unprefixed
+        } else {
+            return None;
         };
         Some(Self {
             anchor,
@@ -216,8 +219,8 @@ fn is_live(snapshot: &RepositorySnapshot, path: &RepoPath) -> bool {
             .any(|ancestor| snapshot.live_files.contains(&ancestor))
 }
 
-/// An unprefixed path such as `main.rs` or `src/lib.rs` may name a file in any package. It is
-/// ambiguous when a live file other than the rename target ends with it.
+/// An unprefixed path such as `src/lib.rs` may name a file in any package. It is ambiguous when a
+/// live file other than the rename target ends with it.
 fn is_ambiguous(snapshot: &RepositorySnapshot, written: &str, fate: &PathHistory) -> bool {
     let Some(written) = RepoPath::parse(written) else {
         return true;
@@ -321,10 +324,11 @@ mod tests {
     #[test]
     fn fixes_keep_the_original_spelling_and_line_reference() {
         let source = "`./old.md` `../lib/a.rs:42` `/lib/a.rs:42:7` `lib/a.rs:10-20` \
-                      ``lib/a.rs#L42`` ` lib/a.rs#L10-L20 ` `old.md`\n";
+                      ``lib/a.rs#L42`` ` lib/a.rs#L10-L20 ` `sub/old.md`\n";
         let history = [
             ("docs/old.md", renamed("docs/guide/new.md")),
             ("lib/a.rs", renamed("src/b.rs")),
+            ("docs/sub/old.md", renamed("docs/guide/new.md")),
         ];
         let files = ["docs/guide/new.md", "src/b.rs"];
         let diagnostics = check_file("docs/index.md", source, &files, &history);
@@ -390,8 +394,12 @@ mod tests {
                       `file:docs/old.md` `docs/old.md/` `docs/*.md` `docs/<name>.md` \
                       `$ROOT/docs/old.md` `~/docs/old.md` `{docs/old.md}` `docs/.../old.md` \
                       `docs/old.md#usage` `C:\\docs\\old.md` `KEY=docs/old.md` `//docs/old.md` \
-                      `build` `docs/old.md:abc`\n";
-        let history = [("docs/old.md", deleted()), ("build", deleted())];
+                      `build` `docs/old.md:abc` `old.md`\n";
+        let history = [
+            ("docs/old.md", deleted()),
+            ("build", deleted()),
+            ("old.md", deleted()),
+        ];
         assert_eq!(check_file("README.md", source, &[], &history), []);
     }
 
@@ -410,12 +418,12 @@ mod tests {
 
     #[test]
     fn unprefixed_paths_fall_back_to_the_document_directory() {
-        let source = "`setup.md`\n";
-        let history = [("docs/setup.md", renamed("docs/install.md"))];
+        let source = "`guides/setup.md`\n";
+        let history = [("docs/guides/setup.md", renamed("docs/install.md"))];
         let diagnostics = check_file("docs/index.md", source, &["docs/install.md"], &history);
         assert_eq!(
             messages(&diagnostics),
-            ["path `docs/setup.md` was renamed to `docs/install.md`"]
+            ["path `docs/guides/setup.md` was renamed to `docs/install.md`"]
         );
         assert_eq!(fixed(source, &diagnostics), "`install.md`\n");
     }
@@ -428,27 +436,49 @@ mod tests {
     }
 
     #[test]
-    fn names_shared_with_live_files_are_ambiguous() {
+    fn bare_names_are_reported_only_when_anchored() {
         let history = [
-            ("main.rs", deleted()),
-            ("src/lib.rs", deleted()),
-            ("config.js", renamed("src/config.js")),
-            ("index.ts", renamed("src/index.ts")),
+            ("requirements.txt", deleted()),
+            (".env", deleted()),
+            ("docs/setup.md", renamed("docs/install.md")),
+        ];
+        let source =
+            "`requirements.txt` `.env` `setup.md` `./requirements.txt` `/.env` `./setup.md`\n";
+        let diagnostics = check_file("docs/index.md", source, &["docs/install.md"], &history);
+        assert_eq!(
+            messages(&diagnostics),
+            [
+                "path `.env` was deleted",
+                "path `docs/setup.md` was renamed to `docs/install.md`",
+            ]
+        );
+        let diagnostics = check_file("README.md", "`./requirements.txt`\n", &[], &history);
+        assert_eq!(
+            messages(&diagnostics),
+            ["path `requirements.txt` was deleted"]
+        );
+    }
+
+    #[test]
+    fn paths_that_end_another_live_file_are_ambiguous() {
+        let history = [
+            ("src/main.rs", deleted()),
+            ("src/index.ts", renamed("app/src/index.ts")),
+            ("lib/config.js", renamed("src/lib/config.js")),
         ];
         let files = [
-            "src/main.rs",
-            "crates/a/src/lib.rs",
-            "src/config.js",
-            "src/index.ts",
-            "web/index.ts",
+            "crates/a/src/main.rs",
+            "app/src/index.ts",
+            "web/src/index.ts",
+            "src/lib/config.js",
         ];
-        let source = "`main.rs` `src/lib.rs` `config.js` `index.ts` `/main.rs`\n";
+        let source = "`src/main.rs` `src/index.ts` `lib/config.js` `/src/main.rs`\n";
         let diagnostics = check_file("README.md", source, &files, &history);
         assert_eq!(
             messages(&diagnostics),
             [
-                "path `config.js` was renamed to `src/config.js`",
-                "path `main.rs` was deleted",
+                "path `lib/config.js` was renamed to `src/lib/config.js`",
+                "path `src/main.rs` was deleted",
             ]
         );
     }
@@ -468,15 +498,15 @@ mod tests {
 
     #[test]
     fn suppression_comments_silence_stale_path() {
-        let source = "<!-- koke-ignore-next-line stale-path -->\n`a.rs`\n\n\
-                      <!-- koke-ignore-next-line broken-link -->\n`b.rs`\n";
+        let source = "<!-- koke-ignore-next-line stale-path -->\n`src/a.rs`\n\n\
+                      <!-- koke-ignore-next-line broken-link -->\n`src/b.rs`\n";
         let snapshot = snapshot_with(
             &[("README.md", source)],
-            &[("a.rs", deleted()), ("b.rs", deleted())],
+            &[("src/a.rs", deleted()), ("src/b.rs", deleted())],
         );
         let doc = &snapshot.documents[&path("README.md")];
         let diagnostics = analyze_document(doc, &snapshot, &Config::default());
-        assert_eq!(messages(&diagnostics), ["path `b.rs` was deleted"]);
+        assert_eq!(messages(&diagnostics), ["path `src/b.rs` was deleted"]);
     }
 
     #[test]

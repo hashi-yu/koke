@@ -424,13 +424,17 @@ fn stale_path_reports_renamed_file_with_fix() {
 #[test]
 fn stale_path_follows_multi_hop_renames_and_reports_deletions() {
     let repo = Fixture::repo();
-    repo.write("a.txt", "a\n");
+    repo.write("notes/a.txt", "a\n");
     repo.write("scripts/setup.sh", "echo\n");
-    repo.write("README.md", "See `a.txt` and run `scripts/setup.sh`.\n");
+    repo.write(
+        "README.md",
+        "See `notes/a.txt` and run `scripts/setup.sh`.\n",
+    );
     repo.commit("initial");
-    repo.git(&["mv", "a.txt", "b.txt"]);
+    repo.git(&["mv", "notes/a.txt", "notes/b.txt"]);
     let first_rename = repo.commit("a to b");
-    repo.git(&["mv", "b.txt", "notes.txt"]);
+    fs::create_dir(repo.root().join("docs")).unwrap();
+    repo.git(&["mv", "notes/b.txt", "docs/notes.txt"]);
     repo.git(&["rm", "--quiet", "scripts/setup.sh"]);
     let delete_commit = repo.commit("b to notes, drop setup");
 
@@ -441,14 +445,17 @@ fn stale_path_follows_multi_hop_renames_and_reports_deletions() {
         [
             &json!({
                 "kind": "path_renamed",
-                "old_path": "a.txt",
-                "new_path": "notes.txt",
+                "old_path": "notes/a.txt",
+                "new_path": "docs/notes.txt",
                 "commit": first_rename,
             }),
             &json!({"kind": "path_deleted", "path": "scripts/setup.sh", "commit": delete_commit}),
         ]
     );
-    assert_eq!(report["diagnostics"][0]["fix"]["replacement"], "notes.txt");
+    assert_eq!(
+        report["diagnostics"][0]["fix"]["replacement"],
+        "docs/notes.txt"
+    );
     assert_eq!(report["diagnostics"][1]["fix"], Value::Null);
 }
 
@@ -551,10 +558,10 @@ fn history_below_a_symlink_or_submodule_is_not_an_error() {
 #[test]
 fn stale_path_skips_changelogs_unless_configured() {
     let repo = Fixture::repo();
-    repo.write("old.sh", "\n");
+    repo.write("scripts/old.sh", "\n");
     repo.commit("initial");
-    repo.git(&["rm", "--quiet", "old.sh"]);
-    repo.write("CHANGELOG.md", "- Removed `old.sh`.\n");
+    repo.git(&["rm", "--quiet", "scripts/old.sh"]);
+    repo.write("CHANGELOG.md", "- Removed `scripts/old.sh`.\n");
     repo.commit("drop old.sh");
 
     let (code, _) = json_report(repo.root());
@@ -569,11 +576,11 @@ fn stale_path_skips_changelogs_unless_configured() {
 #[test]
 fn stale_path_is_silent_in_a_shallow_clone() {
     let origin = Fixture::repo();
-    origin.write("old.rs", "\n");
+    origin.write("src/old.rs", "\n");
     origin.commit("add old");
-    origin.git(&["mv", "old.rs", "new.rs"]);
+    origin.git(&["mv", "src/old.rs", "src/new.rs"]);
     origin.commit("rename");
-    origin.write("README.md", "Edit `old.rs`.\n");
+    origin.write("README.md", "Edit `src/old.rs`.\n");
     origin.commit("mention old path");
     let clone = origin.shallow_clone();
     let root = clone.root().join("clone");
