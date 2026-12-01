@@ -266,7 +266,8 @@ fn placeholders_variables_and_quoted_names_are_skipped() {
     let source = sh(
         "npm run <script>\nnpm run {name}\nnpm run $SCRIPT\nnpm run 'build'\n\
                      npm run \"x\"\nnpm run build:*\nnpm run test?\nmake [target]\nmake ...\n\
-                     make foo...\nnpm run `x`\nmake %\njust RECIPE\nmake TARGET\nnpm run SCRIPT_NAME",
+                     make foo...\nnpm run `x`\nmake %\njust RECIPE\nmake TARGET\nnpm run SCRIPT_NAME\n\
+         npm run dev/build/preview",
     );
     assert_eq!(run(&[PACKAGE, MAKEFILE, JUSTFILE], &source), []);
 }

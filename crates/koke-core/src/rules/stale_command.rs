@@ -36,9 +36,11 @@ use crate::types::{Diagnostic, Evidence, RepoPath, RuleId, Severity, SourceSpan}
 
 use shell::{Word, block_commands, inline_command, is_assignment};
 
-/// Characters that mark a name as a placeholder, variable, glob, or quoted text.
-const NON_NAME_CHARS: [char; 17] = [
-    '<', '>', '{', '}', '$', '*', '?', '[', ']', '\'', '"', '`', '(', ')', '\\', '=', '%',
+/// Characters that mark a name as a placeholder, variable, glob, or quoted text. A `/` lists
+/// alternatives (`npm run dev/build`) or names a path (`just dir/recipe`, `bun run src/x.ts`,
+/// `make out/app`), which the runner resolves outside the manifest.
+const NON_NAME_CHARS: [char; 18] = [
+    '<', '>', '{', '}', '$', '*', '?', '[', ']', '\'', '"', '`', '(', ')', '\\', '=', '%', '/',
 ];
 
 /// Directories of test data. Markdown there is input to a test, often a sample README of some
@@ -390,8 +392,7 @@ fn just_recipe<'a>(args: &[&'a Word]) -> Option<&'a Word> {
                 return None;
             }
         } else if !is_assignment(text) {
-            // `just dir/recipe` runs the justfile in `dir`.
-            return (!text.contains('/')).then_some(*arg);
+            return Some(*arg);
         }
     }
     None
@@ -582,7 +583,6 @@ fn runs_other_than_scripts(
         Runner::Yarn => package.binaries.contains(name),
         Runner::Bun => {
             package.binaries.contains(name)
-                || name.contains('/')
                 || Path::new(name)
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -593,10 +593,10 @@ fn runs_other_than_scripts(
     }
 }
 
-/// A target that may be a file: one with a `.` or `/`, an existing root file or directory, or
-/// one that a built-in implicit rule can build from a root source file such as `name.c`.
+/// A target that may be a file: one with a `.`, an existing root file or directory, or one that
+/// a built-in implicit rule can build from a root source file such as `name.c`.
 fn is_file_target(name: &str, live_files: &BTreeSet<RepoPath>) -> bool {
-    name.contains(['.', '/'])
+    name.contains('.')
         || live_files
             .iter()
             .any(|file| file.as_str() == name || file.as_str().starts_with(&format!("{name}/")))
