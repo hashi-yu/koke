@@ -378,6 +378,67 @@ fn gitignored_markdown_is_not_checked() {
 }
 
 #[test]
+fn koke_toml_in_root_is_discovered() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[a](missing.md)\n");
+    repo.write("docs/archive/old.md", "[b](gone.md)\n");
+    repo.write("koke.toml", "exclude = [\"docs/archive\"]\n");
+    repo.commit("initial");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(report["checked_files"], 1);
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": "missing.md"})]
+    );
+
+    repo.write("koke.toml", "[rules]\nbroken-link = false\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["checked_files"], 2);
+}
+
+#[test]
+fn explicit_config_replaces_discovered_file() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[a](missing.md)\n");
+    repo.write("koke.toml", "[rules]\nbroken-link = false\n");
+    let other = Fixture::plain();
+    other.write("strict.toml", "[rules]\nbroken-link = true\n");
+
+    let config = other.root().join("strict.toml");
+    let output = koke(repo.root(), &["--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stdout(&output).contains("[broken-link] link target `missing.md` does not exist"));
+}
+
+#[test]
+fn invalid_or_missing_config_exits_two() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "# Project\n");
+    repo.write("koke.toml", "[rules]\nbroken-links = false\n");
+
+    let output = koke(repo.root(), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let message = stderr(&output);
+    assert!(
+        message.starts_with("koke: error: invalid config "),
+        "{message}"
+    );
+    assert!(
+        message.contains("unknown variant `broken-links`"),
+        "{message}"
+    );
+    assert_eq!(stdout(&output), "");
+
+    let missing = repo.root().join("missing.toml");
+    let output = koke(repo.root(), &["--config", missing.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("koke: error: cannot read"));
+}
+
+#[test]
 fn errors_exit_two() {
     let dir = Fixture::plain();
     let missing = dir.root().join("missing");
