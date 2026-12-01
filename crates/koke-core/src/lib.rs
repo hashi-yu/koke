@@ -4,6 +4,7 @@
 //! future `koke-lsp` share the exact same indexing, rules, and diagnostics.
 
 pub mod config;
+pub mod markdown;
 pub mod types;
 
 /// Returns the crate version.

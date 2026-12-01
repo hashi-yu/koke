@@ -10,6 +10,7 @@ description = "Core analysis engine for koke, a high-precision Markdown document
 workspace = true
 
 [dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
