@@ -511,6 +511,43 @@ fn stale_path_ignores_paths_that_are_now_gitignored() {
     );
 }
 
+/// `git check-ignore` refuses paths beyond a symlink or inside a submodule; neither may fail the
+/// check.
+#[cfg(unix)]
+#[test]
+fn history_below_a_symlink_or_submodule_is_not_an_error() {
+    let library = Fixture::repo();
+    library.write("lib.txt", "library\n");
+    library.commit("library");
+
+    let repo = Fixture::repo();
+    repo.write("lib/a.txt", "a\n");
+    repo.write("real/b.txt", "b\n");
+    repo.write("vendor/v.txt", "v\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "-r", "lib", "vendor"]);
+    std::os::unix::fs::symlink("real", repo.root().join("lib")).unwrap();
+    let url = format!("file://{}", library.root().display());
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "--quiet",
+        &url,
+        "vendor",
+    ]);
+    repo.write("README.md", "`/lib/a.txt` `/vendor/v.txt`\n");
+    let delete_commit = repo.commit("replace with a symlink and a submodule");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "path_deleted", "path": "vendor/v.txt", "commit": delete_commit})]
+    );
+}
+
 #[test]
 fn stale_path_skips_changelogs_unless_configured() {
     let repo = Fixture::repo();

@@ -1,6 +1,7 @@
 //! Git deletion and rename history for paths that no longer exist.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -22,7 +23,8 @@ pub enum PathHistory {
 /// Latest known fate of every path that Git history shows was renamed or deleted.
 ///
 /// [`load_git_history`] leaves out paths that `.gitignore` rules ignore now: a build output or
-/// `.env` file that was once committed and later ignored is absent on purpose.
+/// `.env` file that was once committed and later ignored is absent on purpose. It also leaves out
+/// paths below a directory that is now a symlink, which Git cannot address.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitPathHistory(BTreeMap<RepoPath, PathHistory>);
 
@@ -119,7 +121,7 @@ fn record_rename(
 }
 
 /// Reads rename and deletion history for the repository containing `root`, without paths that
-/// are ignored now.
+/// are ignored now or lie below a symlink.
 ///
 /// Paths are relative to `root`, which may be a subdirectory of the work tree. A directory
 /// outside any work tree, or a machine without `git`, yields [`HistoryState::NoGit`]. A
@@ -169,17 +171,37 @@ pub fn load_git_history(
         ],
     )?;
     let mut history = parse_name_status_z(&log, live_files);
+    // `git check-ignore` rejects paths below a symlink, so drop those first.
+    let symlinks = symlinked_dirs(root, history.0.keys());
+    history
+        .0
+        .retain(|path, _| !path.ancestors().any(|dir| symlinks.contains(&dir)));
     let ignored = ignored_paths(root, history.0.keys())?;
     history.0.retain(|path, _| !ignored.contains(path));
     Ok((state, history))
 }
 
-/// Returns the members of `paths` that `.gitignore` rules ignore.
+/// Ancestor directories of `paths` that are symlinks on disk.
+fn symlinked_dirs<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a RepoPath>,
+) -> BTreeSet<RepoPath> {
+    let dirs: BTreeSet<RepoPath> = paths.flat_map(RepoPath::ancestors).collect();
+    dirs.into_iter()
+        .filter(|dir| {
+            fs::symlink_metadata(root.join(dir.as_str()))
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        })
+        .collect()
+}
+
+/// Returns the members of `paths` that `.gitignore` rules ignore. `--no-index` lets paths inside
+/// a submodule through instead of failing the whole query.
 fn ignored_paths<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a RepoPath>,
 ) -> Result<BTreeSet<RepoPath>, LoadError> {
-    const ARGS: [&str; 3] = ["check-ignore", "-z", "--stdin"];
+    const ARGS: [&str; 4] = ["check-ignore", "-z", "--no-index", "--stdin"];
     let input: Vec<u8> = paths
         .flat_map(|path| path.as_str().bytes().chain([0]))
         .collect();
