@@ -1,10 +1,10 @@
 //! Markdown parsing into the facts rules check: headings, link destinations, inline code spans,
-//! HTML anchors, and suppression comments, each with exact source spans.
+//! fenced code blocks, HTML anchors, and suppression comments, each with exact source spans.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::types::{LineCol, RepoPath, RuleId, SourceSpan};
 
@@ -25,6 +25,8 @@ pub struct ParsedDocument {
     pub links: Vec<LinkRef>,
     /// Inline code spans in source order. Fenced and indented code blocks are not included.
     pub inline_codes: Vec<InlineCode>,
+    /// Fenced code blocks in source order. Indented code blocks are not included.
+    pub code_blocks: Vec<CodeBlock>,
     /// `id` and `name` attribute values found in raw HTML.
     pub explicit_anchors: BTreeSet<String>,
     pub suppressions: Vec<Suppression>,
@@ -78,6 +80,43 @@ pub struct InlineCode {
     pub content_span: Option<SourceSpan>,
 }
 
+/// A fenced code block such as ```` ```sh ````.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlock {
+    /// The first word of the info string, lowercased: `sh` for ```` ```Sh title="x" ````.
+    pub lang: Option<String>,
+    /// Content lines in source order, one per source line, without container prefixes such as
+    /// `> ` or the fence's indentation.
+    pub lines: Vec<CodeLine>,
+    /// From the opening fence through the closing fence.
+    pub span: SourceSpan,
+}
+
+/// One line of a fenced code block. `text` is exactly the source text at `span`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLine {
+    pub text: String,
+    pub span: SourceSpan,
+}
+
+impl CodeLine {
+    /// The span of `text[range]`.
+    #[must_use]
+    pub fn subspan(&self, range: Range<usize>) -> SourceSpan {
+        let column = |offset: usize| self.span.start.column + self.text[..offset].chars().count();
+        let at = |offset| LineCol {
+            line: self.span.start.line,
+            column: column(offset),
+        };
+        SourceSpan {
+            byte_start: self.span.byte_start + range.start,
+            byte_end: self.span.byte_start + range.end,
+            start: at(range.start),
+            end: at(range.end),
+        }
+    }
+}
+
 /// A `<!-- koke-ignore-next-line [rule-id ...] -->` comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suppression {
@@ -111,6 +150,7 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
         headings: Vec::new(),
         links: Vec::new(),
         inline_codes: Vec::new(),
+        code_blocks: code_blocks(source, &index),
         explicit_anchors: BTreeSet::new(),
         suppressions: Vec::new(),
     };
@@ -204,6 +244,99 @@ pub fn parse_markdown(path: RepoPath, source: &str) -> ParsedDocument {
     );
     doc.links.sort_by_key(|link| link.span.byte_start);
     doc
+}
+
+/// Every fenced code block whose lines can be located exactly.
+fn code_blocks(source: &str, index: &LineIndex<'_>) -> Vec<CodeBlock> {
+    let mut blocks = Vec::new();
+    let mut open: Option<OpenCodeBlock> = None;
+    for (event, range) in Parser::new_ext(source, GFM_OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                open = Some(OpenCodeBlock::new(&info, range));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                blocks.extend(open.take().and_then(|block| block.close(source, index)));
+            }
+            Event::Text(text) => {
+                if let Some(block) = open.as_mut() {
+                    block.push_text(source, index, range, &text);
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// A fenced code block whose end event has not arrived yet.
+struct OpenCodeBlock {
+    lang: Option<String>,
+    range: Range<usize>,
+    /// Content byte range on each source line, keyed by one-based line number.
+    lines: BTreeMap<usize, Range<usize>>,
+    /// Set when a text event does not match the source, so line spans cannot be exact.
+    inexact: bool,
+}
+
+impl OpenCodeBlock {
+    fn new(info: &str, range: Range<usize>) -> Self {
+        let lang = info
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .find(|word| !word.is_empty())
+            .map(str::to_lowercase);
+        Self {
+            lang,
+            range,
+            lines: BTreeMap::new(),
+            inexact: false,
+        }
+    }
+
+    /// Records the source lines that a text event at `range` covers. A text event may hold
+    /// several lines, and inside a container such as a block quote each line arrives alone.
+    fn push_text(&mut self, source: &str, index: &LineIndex<'_>, range: Range<usize>, text: &str) {
+        if source.get(range.clone()) != Some(text) {
+            self.inexact = true;
+            return;
+        }
+        let mut start = range.start;
+        for piece in text.split_inclusive('\n') {
+            let content = piece.trim_end_matches('\n').trim_end_matches('\r');
+            let end = start + content.len();
+            let line = index.line_col(start).line;
+            // A CRLF line arrives as `text` then `\n`; the empty piece must not swallow the `\r`.
+            self.lines
+                .entry(line)
+                .and_modify(|existing| {
+                    if !content.is_empty() {
+                        existing.end = end;
+                    }
+                })
+                .or_insert(start..end);
+            start += piece.len();
+        }
+    }
+
+    /// Returns the finished block, or `None` when its lines could not be located exactly.
+    fn close(self, source: &str, index: &LineIndex<'_>) -> Option<CodeBlock> {
+        if self.inexact {
+            return None;
+        }
+        let lines = self
+            .lines
+            .into_values()
+            .map(|range| CodeLine {
+                text: source[range.clone()].to_owned(),
+                span: index.span(range),
+            })
+            .collect();
+        Some(CodeBlock {
+            lang: self.lang,
+            lines,
+            span: index.span(self.range),
+        })
+    }
 }
 
 /// Appends rendered text to the open heading, skipping image alt text, which GitHub drops.
@@ -802,6 +935,123 @@ mod tests {
     fn code_blocks_are_not_inline_code() {
         let source = "```\n`fenced.md`\n```\n\n    `indented.md`\n\n<div>`html.md`</div>\n";
         assert_eq!(parse(source).inline_codes, []);
+    }
+
+    type BlockLines = (Option<String>, Vec<(usize, usize, String)>);
+
+    /// Each block's language and `(line, column, text)` per line, after checking that every
+    /// line's span covers exactly its text on one line.
+    fn blocks(source: &str) -> Vec<BlockLines> {
+        parse(source)
+            .code_blocks
+            .into_iter()
+            .map(|block| {
+                let lines = block
+                    .lines
+                    .into_iter()
+                    .map(|line| {
+                        assert_eq!(&source[line.span.byte_start..line.span.byte_end], line.text);
+                        assert_eq!(line.span.start.line, line.span.end.line);
+                        (line.span.start.line, line.span.start.column, line.text)
+                    })
+                    .collect();
+                (block.lang, lines)
+            })
+            .collect()
+    }
+
+    fn lines(entries: &[(usize, usize, &str)]) -> Vec<(usize, usize, String)> {
+        entries
+            .iter()
+            .map(|&(line, column, text)| (line, column, text.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn records_fenced_code_block_lines_with_exact_spans() {
+        let source = "Intro\n\n```sh\nnpm run a\n\n  make b\n```\n";
+        assert_eq!(
+            blocks(source),
+            [(
+                Some("sh".to_owned()),
+                lines(&[(4, 1, "npm run a"), (5, 1, ""), (6, 1, "  make b")])
+            )]
+        );
+        let block = &parse(source).code_blocks[0];
+        assert_eq!(block.span.start, LineCol { line: 3, column: 1 });
+        assert_eq!(block.span.end.line, 7);
+    }
+
+    #[test]
+    fn code_block_lines_drop_container_prefixes_and_fence_indentation() {
+        let source = "> ```bash\n> npm run a\n>\n> make b\n> ```\n\n\
+                      - item\n\n  ```sh\n  just c\n    cargo d\n  ```\n\n\
+                      > - ```sh\n>   e\n>   ```\n";
+        assert_eq!(
+            blocks(source),
+            [
+                (
+                    Some("bash".to_owned()),
+                    lines(&[(2, 3, "npm run a"), (3, 2, ""), (4, 3, "make b")])
+                ),
+                (
+                    Some("sh".to_owned()),
+                    lines(&[(10, 3, "just c"), (11, 3, "  cargo d")])
+                ),
+                (Some("sh".to_owned()), lines(&[(15, 5, "e")])),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_block_lines_exclude_carriage_returns() {
+        let source = "```sh\r\nnpm run a\r\n\r\nmake b\r\n```\r\n";
+        let (_, lines) = blocks(source).remove(0);
+        let texts: Vec<_> = lines
+            .iter()
+            .map(|(line, _, text)| (*line, text.as_str()))
+            .collect();
+        assert_eq!(texts, [(2, "npm run a"), (3, ""), (4, "make b")]);
+    }
+
+    #[test]
+    fn code_block_language_is_the_first_info_word_lowercased() {
+        let source = "```Bash title=\"x\"\na\n```\n\n~~~ console,linenos\nb\n~~~\n\n\
+                      ```\nc\n```\n\n```{.sh}\nd\n```\n\n    indented\n\n```sh\nunclosed\n";
+        let langs: Vec<_> = blocks(source).into_iter().map(|(lang, _)| lang).collect();
+        assert_eq!(
+            langs,
+            [
+                Some("bash".to_owned()),
+                Some("console".to_owned()),
+                None,
+                Some("{.sh}".to_owned()),
+                Some("sh".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_line_subspan_counts_characters() {
+        let source = "> ```sh\n> echo 日本 && make b\n> ```\n";
+        let line = &parse(source).code_blocks[0].lines[0];
+        let offset = line.text.find("make").unwrap();
+        let span = line.subspan(offset..line.text.len());
+        assert_eq!(&source[span.byte_start..span.byte_end], "make b");
+        assert_eq!(
+            span.start,
+            LineCol {
+                line: 2,
+                column: 14
+            }
+        );
+        assert_eq!(
+            span.end,
+            LineCol {
+                line: 2,
+                column: 20
+            }
+        );
     }
 
     #[test]
