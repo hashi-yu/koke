@@ -3,7 +3,9 @@
 //!
 //! Only a key that some commit removed from a live template, that no live template still
 //! defines, even in a comment, and that no file other than Markdown still names is reported. A
-//! key that code still reads, or that moved to a schema or compose file, is not stale. Any other upper-case name, such as `PATH` or a
+//! key that code still reads, or that moved to a schema or compose file, is not stale. The
+//! mention must also sit on a line that Git blame dates before the removal: a line written in
+//! or after the removing commit, such as a migration note, names the old key on purpose. Any other upper-case name, such as `PATH` or a
 //! constant, is never flagged. `diff` and `patch` blocks, which show removed lines on purpose,
 //! and Markdown in test data directories such as `fixtures/` are skipped.
 
@@ -50,6 +52,9 @@ pub fn check(
         .flat_map(|line| identifiers(&line.text).map(|(range, name)| (name, line.subspan(range))));
     inline
         .chain(blocks)
+        .filter(|(name, span)| {
+            history.predates_removal(&doc.path, span.start.line..=span.end.line, name)
+        })
         .filter_map(|(name, span)| {
             let removed = history.get(name)?;
             Some(diagnostic(doc, name, removed, span))
@@ -106,15 +111,19 @@ fn diagnostic(
 mod tests {
     use super::*;
     use crate::config::parse_config;
+    use crate::git::EnvKeyHistory;
     use crate::rules::analyze_document;
     use crate::rules::tests::{path, snapshot_with};
     use crate::snapshot::RepositorySnapshot;
 
     /// A snapshot with `files` where `OLD_API_KEY` and `LEGACY_DB_URL` were removed from
     /// `.env.example`.
+    /// Every line of every document that names a removed key predates its removal, except lines
+    /// that contain `new:`.
     fn snapshot(files: &[(&str, &str)]) -> RepositorySnapshot {
         let mut snapshot = snapshot_with(files, &[]);
-        snapshot.git_env_keys = ["OLD_API_KEY", "LEGACY_DB_URL"]
+        let keys = ["OLD_API_KEY", "LEGACY_DB_URL"];
+        let removed = keys
             .into_iter()
             .map(|key| {
                 let removed = RemovedEnvKey {
@@ -124,6 +133,22 @@ mod tests {
                 (key.to_owned(), removed)
             })
             .collect();
+        let stale_lines = files
+            .iter()
+            .map(|(name, source)| {
+                let lines = source
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !line.contains("new:"))
+                    .map(|(index, line)| {
+                        let named = keys.into_iter().filter(|key| line.contains(key));
+                        (index + 1, named.map(str::to_owned).collect())
+                    })
+                    .collect();
+                (path(name), lines)
+            })
+            .collect();
+        snapshot.git_env_keys = EnvKeyHistory::new(removed, stale_lines);
         snapshot
     }
 
@@ -277,6 +302,18 @@ mod tests {
         assert_eq!(
             found(&run(source)),
             [(11, 1, "LEGACY_DB_URL"), (14, 1, "LEGACY_DB_URL")]
+        );
+    }
+
+    #[test]
+    fn ignores_lines_written_after_the_removal() {
+        let source = "`OLD_API_KEY` was removed (new: see the guide).\n\n\
+                      ```sh\nOLD_API_KEY=1 # new: kept\nLEGACY_DB_URL=1\n```\n\n\
+                      `LEGACY_DB_URL\nnew: OLD_API_KEY`\n";
+        assert_eq!(
+            found(&run(source)),
+            [(5, 1, "LEGACY_DB_URL"), (8, 1, "LEGACY_DB_URL")],
+            "an inline code span on several lines counts when any of them predates the removal"
         );
     }
 

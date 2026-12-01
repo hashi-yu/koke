@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -193,26 +194,52 @@ pub struct RemovedEnvKey {
 }
 
 /// Environment variables that Git history shows were removed from an env template, that no live
-/// env template defines, even in a comment, and that no live file other than Markdown names.
+/// env template defines, even in a comment, and that no live file other than Markdown names,
+/// together with the Markdown lines that name them and that Git blame dates before the removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EnvKeyHistory(BTreeMap<String, RemovedEnvKey>);
+pub struct EnvKeyHistory {
+    removed: BTreeMap<String, RemovedEnvKey>,
+    /// Document, then one-based line, then the removed keys that line names. A line last
+    /// changed in or after the removing commit, or not committed, is left out: its author knew.
+    stale_lines: BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>>,
+}
 
 impl EnvKeyHistory {
+    #[must_use]
+    pub fn new(
+        removed: BTreeMap<String, RemovedEnvKey>,
+        stale_lines: BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>>,
+    ) -> Self {
+        Self {
+            removed,
+            stale_lines,
+        }
+    }
+
     /// Returns where and when `key` was removed, if history records it.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&RemovedEnvKey> {
-        self.0.get(key)
+        self.removed.get(key)
     }
 
+    /// Returns whether no document line names a key that was removed after the line was written.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.stale_lines.is_empty()
     }
-}
 
-impl FromIterator<(String, RemovedEnvKey)> for EnvKeyHistory {
-    fn from_iter<I: IntoIterator<Item = (String, RemovedEnvKey)>>(entries: I) -> Self {
-        Self(entries.into_iter().collect())
+    /// Returns whether one of `lines` of `doc` names `key` and was last changed before `key`
+    /// was removed.
+    #[must_use]
+    pub fn predates_removal(
+        &self,
+        doc: &RepoPath,
+        lines: RangeInclusive<usize>,
+        key: &str,
+    ) -> bool {
+        self.stale_lines
+            .get(doc)
+            .is_some_and(|stale| stale.range(lines).any(|(_, keys)| keys.contains(key)))
     }
 }
 
@@ -322,6 +349,7 @@ pub fn load_env_history<'a>(
     history_state: HistoryState,
     env_files: &[RepoPath],
     other_files: impl IntoIterator<Item = &'a RepoPath>,
+    documents: impl IntoIterator<Item = &'a RepoPath>,
 ) -> Result<EnvKeyHistory, LoadError> {
     let has_commits = || {
         git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])
@@ -378,12 +406,109 @@ pub fn load_env_history<'a>(
             }
         }
     }
-    if !history.is_empty() {
-        let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
-        let named = named_in_files(root, &other_files, &history);
-        history.retain(|key, _| !named.contains(key));
+    if history.is_empty() {
+        return Ok(EnvKeyHistory::default());
     }
-    Ok(EnvKeyHistory(history))
+    let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
+    let named = named_in_files(root, &other_files, &history);
+    history.retain(|key, _| !named.contains(key));
+    let stale_lines = stale_lines(root, &history, documents);
+    Ok(EnvKeyHistory::new(history, stale_lines))
+}
+
+/// The lines of `documents` that name a key in `history` and that `git blame` proves were last
+/// changed in a commit that does not contain the key's removal. Documents that blame cannot
+/// read, such as untracked ones, have no such lines.
+fn stale_lines<'a>(
+    root: &Path,
+    history: &BTreeMap<String, RemovedEnvKey>,
+    documents: impl IntoIterator<Item = &'a RepoPath>,
+) -> BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>> {
+    let mut contains_removal: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut stale = BTreeMap::new();
+    for doc in documents {
+        let Ok(source) = fs::read_to_string(root.join(doc.as_str())) else {
+            continue;
+        };
+        let mentions: BTreeMap<usize, BTreeSet<&str>> = source
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let keys = words(line).filter(|word| history.contains_key(*word));
+                (index + 1, keys.collect::<BTreeSet<_>>())
+            })
+            .filter(|(_, keys)| !keys.is_empty())
+            .collect();
+        if mentions.is_empty() {
+            continue;
+        }
+        let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
+        args.extend(mentions.keys().map(|line| format!("-L{line},{line}")));
+        args.extend(["--".to_owned(), doc.as_str().to_owned()]);
+        let Ok(output) = git_command(root).args(&args).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let blamed = parse_blame_porcelain(&output.stdout);
+        let mut doc_stale: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for (line, keys) in mentions {
+            let Some(line_commit) = blamed.get(&line).filter(|c| !is_null_commit(c)) else {
+                continue;
+            };
+            for key in keys {
+                let removal = history[key].commit.clone();
+                let contained = *contains_removal
+                    .entry((removal.clone(), line_commit.clone()))
+                    .or_insert_with(|| is_ancestor(root, &removal, line_commit) != Some(false));
+                if !contained {
+                    doc_stale.entry(line).or_default().insert(key.to_owned());
+                }
+            }
+        }
+        if !doc_stale.is_empty() {
+            stale.insert(doc.clone(), doc_stale);
+        }
+    }
+    stale
+}
+
+/// Whether `ancestor` is `commit` or one of its ancestors, or `None` when Git cannot tell.
+fn is_ancestor(root: &Path, ancestor: &str, commit: &str) -> Option<bool> {
+    let output = git(root, &["merge-base", "--is-ancestor", ancestor, commit]).ok()?;
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// The hash `git blame` gives lines that are not committed yet.
+fn is_null_commit(commit: &str) -> bool {
+    commit.bytes().all(|byte| byte == b'0')
+}
+
+/// Parses `git blame --porcelain` output into the commit that last changed each one-based line.
+#[must_use]
+pub fn parse_blame_porcelain(bytes: &[u8]) -> BTreeMap<usize, String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| !line.starts_with('\t'))
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let commit = fields.next()?;
+            let is_hash = commit.len() >= 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+            let final_line = fields.nth(1)?.parse().ok()?;
+            is_hash.then(|| (final_line, commit.to_owned()))
+        })
+        .collect()
+}
+
+/// Maximal runs of ASCII letters, digits, and `_` in `text`.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
 }
 
 /// The members of `keys` that some text file among `files` names as a whole word. Binary and
@@ -825,5 +950,32 @@ mod tests {
         let files = [path("a.ts"), path("b.bin"), path("missing.ts")];
         let files: Vec<&RepoPath> = files.iter().collect();
         assert_eq!(named_in_files(root, &files, &removed), keys(&["OLD_KEY"]));
+    }
+
+    #[test]
+    fn parses_real_blame_porcelain_output() {
+        // Captured from `git blame --porcelain -L 1,1 -L 3,3` with line 3 edited but not
+        // committed.
+        let bytes = b"ae8aeefa2fd4b97fe93a49294af6992b879d0931 1 1 1\nauthor a\n\
+            author-mail <a@b>\nauthor-time 1796145497\nauthor-tz +0900\ncommitter a\n\
+            committer-mail <a@b>\ncommitter-time 1796145497\ncommitter-tz +0900\nsummary one\n\
+            boundary\nfilename README.md\n\tone OLD_KEY\n\
+            0000000000000000000000000000000000000000 3 3 1\nauthor Not Committed Yet\n\
+            author-mail <not.committed.yet>\nauthor-time 1796145497\nauthor-tz +0900\n\
+            committer Not Committed Yet\ncommitter-mail <not.committed.yet>\n\
+            committer-time 1796145497\ncommitter-tz +0900\n\
+            summary Version of README.md from README.md\n\
+            previous 2b0f0210692cc3e7808e7fa1df03fbffead5b886 README.md\n\
+            filename README.md\n\tthree OLD_KEY dirty\n";
+        let blamed = parse_blame_porcelain(bytes);
+        assert_eq!(
+            blamed,
+            BTreeMap::from([
+                (1, "ae8aeefa2fd4b97fe93a49294af6992b879d0931".to_owned()),
+                (3, "0000000000000000000000000000000000000000".to_owned()),
+            ])
+        );
+        assert!(is_null_commit(&blamed[&3]));
+        assert!(!is_null_commit(&blamed[&1]));
     }
 }
