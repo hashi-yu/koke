@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check Markdown files for broken links and heading anchors.
+    /// Check Markdown files for broken links, heading anchors, and stale file paths.
     ///
     /// Exits 0 when no problems are found, 1 when problems are found, and 2 on errors.
     Check {

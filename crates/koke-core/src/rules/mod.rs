@@ -1,14 +1,16 @@
 //! Rule dispatch, suppression filtering, and report assembly.
 
 pub mod broken_link;
+pub mod stale_path;
 
 use crate::config::Config;
 use crate::markdown::ParsedDocument;
 use crate::snapshot::RepositorySnapshot;
 use crate::types::{CheckReport, Diagnostic, HistoryState, ReportWarning, RuleId};
 
-const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so links to paths renamed or \
-    deleted before the clone depth are reported without rename or deletion evidence. Fetch full \
+const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so paths renamed or deleted \
+    before the clone depth have no rename or deletion evidence: links to them are reported \
+    without it, and file paths in inline code that name them are not reported. Fetch full \
     history (for example `fetch-depth: 0` in actions/checkout) for complete results.";
 
 /// Runs every enabled rule on `doc` and drops suppressed diagnostics.
@@ -28,8 +30,9 @@ pub fn analyze_document(
     {
         match rule {
             RuleId::BrokenLink => diagnostics.extend(broken_link::check(doc, snapshot)),
+            RuleId::StalePath => diagnostics.extend(stale_path::check(doc, snapshot, config)),
             // Implemented in later milestones.
-            RuleId::StalePath | RuleId::StaleCommand | RuleId::StaleEnv => {}
+            RuleId::StaleCommand | RuleId::StaleEnv => {}
         }
     }
     diagnostics.retain(|diagnostic| {

@@ -378,6 +378,155 @@ fn gitignored_markdown_is_not_checked() {
 }
 
 #[test]
+fn stale_path_reports_renamed_file_with_fix() {
+    let repo = Fixture::repo();
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write(
+        "docs/guide.md",
+        "# Guide\n\nStart in `src/old.rs:3` and `../src/old.rs#L1`.\n",
+    );
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/main.rs"]);
+    let rename_commit = repo.commit("rename");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["rule"], "stale-path");
+    assert_eq!(diagnostic["file"], "docs/guide.md");
+    assert_eq!(
+        diagnostic["span"]["start"],
+        json!({"line": 3, "column": 10})
+    );
+    assert_eq!(
+        diagnostic["evidence"],
+        json!({
+            "kind": "path_renamed",
+            "old_path": "src/old.rs",
+            "new_path": "src/main.rs",
+            "commit": rename_commit,
+        })
+    );
+    assert_eq!(diagnostic["fix"]["replacement"], "src/main.rs:3");
+    assert_eq!(diagnostics[1]["fix"]["replacement"], "../src/main.rs#L1");
+
+    let output = koke(repo.root(), &[]);
+    let root = repo.root().display();
+    assert!(stdout(&output).starts_with(&format!(
+        "{root}/docs/guide.md:3:10 [stale-path] path `src/old.rs` was renamed to \
+         `src/main.rs`\n  = renamed in {}; fix: replace with `src/main.rs:3`\n",
+        &rename_commit[..7]
+    )));
+}
+
+#[test]
+fn stale_path_follows_multi_hop_renames_and_reports_deletions() {
+    let repo = Fixture::repo();
+    repo.write("a.txt", "a\n");
+    repo.write("scripts/setup.sh", "echo\n");
+    repo.write("README.md", "See `a.txt` and run `scripts/setup.sh`.\n");
+    repo.commit("initial");
+    repo.git(&["mv", "a.txt", "b.txt"]);
+    let first_rename = repo.commit("a to b");
+    repo.git(&["mv", "b.txt", "notes.txt"]);
+    repo.git(&["rm", "--quiet", "scripts/setup.sh"]);
+    let delete_commit = repo.commit("b to notes, drop setup");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({
+                "kind": "path_renamed",
+                "old_path": "a.txt",
+                "new_path": "notes.txt",
+                "commit": first_rename,
+            }),
+            &json!({"kind": "path_deleted", "path": "scripts/setup.sh", "commit": delete_commit}),
+        ]
+    );
+    assert_eq!(report["diagnostics"][0]["fix"]["replacement"], "notes.txt");
+    assert_eq!(report["diagnostics"][1]["fix"], Value::Null);
+}
+
+#[test]
+fn stale_path_ignores_placeholders_and_ambiguous_names() {
+    let repo = Fixture::repo();
+    repo.write("main.rs", "fn main() {}\n");
+    repo.write("src/lib.rs", "\n");
+    repo.write("build", "#!/bin/sh\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "main.rs", "src/lib.rs", "build"]);
+    // Different contents, so Git records deletions rather than renames.
+    repo.write("crates/app/src/main.rs", "fn main() { app::run() }\n");
+    repo.write("crates/app/src/lib.rs", "pub fn run() {}\n");
+    repo.write(
+        "README.md",
+        "Put code in `path/to/file.ts`, `src/<name>.rs`, or `main.rs`; see `src/lib.rs`.\n\
+         Run `build` or `cargo run --bin main.rs`.\n\n```sh\ncat src/lib.rs\n```\n\n\
+         Root-anchored spellings are unambiguous: `/main.rs` `/src/lib.rs` `/build`.\n",
+    );
+    repo.commit("move into a workspace");
+
+    // History records every deletion; only the root-anchored spellings are reported.
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    let deleted: Vec<&Value> = evidence(&report)
+        .into_iter()
+        .map(|evidence| &evidence["path"])
+        .collect();
+    assert_eq!(deleted, ["main.rs", "src/lib.rs", "build"]);
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["span"]["start"]["line"] == 8)
+    );
+}
+
+#[test]
+fn stale_path_skips_changelogs_unless_configured() {
+    let repo = Fixture::repo();
+    repo.write("old.sh", "\n");
+    repo.commit("initial");
+    repo.git(&["rm", "--quiet", "old.sh"]);
+    repo.write("CHANGELOG.md", "- Removed `old.sh`.\n");
+    repo.commit("drop old.sh");
+
+    let (code, _) = json_report(repo.root());
+    assert_eq!(code, 0);
+
+    repo.write("koke.toml", "[stale-path]\nexclude = []\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1);
+    assert_eq!(report["diagnostics"][0]["rule"], "stale-path");
+}
+
+#[test]
+fn stale_path_is_silent_in_a_shallow_clone() {
+    let origin = Fixture::repo();
+    origin.write("old.rs", "\n");
+    origin.commit("add old");
+    origin.git(&["mv", "old.rs", "new.rs"]);
+    origin.commit("rename");
+    origin.write("README.md", "Edit `old.rs`.\n");
+    origin.commit("mention old path");
+    let clone = origin.shallow_clone();
+    let root = clone.root().join("clone");
+
+    let (code, report) = json_report(&root);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["history_state"], "shallow");
+    let message = report["warnings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("file paths in inline code"), "{message}");
+    assert_eq!(json_report(origin.root()).0, 1);
+}
+
+#[test]
 fn koke_toml_in_root_is_discovered() {
     let repo = Fixture::repo();
     repo.write("README.md", "[a](missing.md)\n");
