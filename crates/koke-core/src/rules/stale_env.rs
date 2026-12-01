@@ -10,10 +10,9 @@
 //! and Markdown in test data directories such as `fixtures/` are skipped.
 
 use std::collections::BTreeSet;
-use std::ops::Range;
 
 use crate::config::Config;
-use crate::git::RemovedEnvKey;
+use crate::git::{RemovedEnvKey, ascii_identifiers};
 use crate::markdown::{CodeBlock, ParsedDocument};
 use crate::rules::is_test_fixture;
 use crate::snapshot::RepositorySnapshot;
@@ -30,10 +29,9 @@ pub fn check(
     if history.is_empty() || config.is_stale_env_excluded(&doc.path) || is_test_fixture(&doc.path) {
         return Vec::new();
     }
-    // An inline code span has one span for all of its names, so report each key once.
     let inline = doc.inline_codes.iter().flat_map(|code| {
         let mut seen = BTreeSet::new();
-        identifiers(&code.text)
+        ascii_identifiers(&code.text)
             .filter(move |(_, name)| seen.insert(*name))
             .map(|(_, name)| (name, code.span))
     });
@@ -49,7 +47,9 @@ pub fn check(
                 .any(|s| s.covers(block.span.start.line, RuleId::StaleEnv))
         })
         .flat_map(|block| &block.lines)
-        .flat_map(|line| identifiers(&line.text).map(|(range, name)| (name, line.subspan(range))));
+        .flat_map(|line| {
+            ascii_identifiers(&line.text).map(|(range, name)| (name, line.subspan(range)))
+        });
     inline
         .chain(blocks)
         .filter(|(name, span)| {
@@ -64,23 +64,6 @@ pub fn check(
 
 fn is_diff(block: &CodeBlock) -> bool {
     matches!(block.lang.as_deref(), Some("diff" | "patch"))
-}
-
-/// Maximal runs of ASCII letters, digits, and `_` in `text`, with their byte ranges. A key
-/// matches only a whole run, so `OLD_KEY` is not found in `MY_OLD_KEY` or `OLD_KEY_V2`.
-fn identifiers(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
-    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let start = at + bytes[at..].iter().position(is_word)?;
-        let end = bytes[start..]
-            .iter()
-            .position(|byte| !is_word(byte))
-            .map_or(bytes.len(), |length| start + length);
-        at = end;
-        Some((start..end, &text[start..end]))
-    })
 }
 
 fn diagnostic(
@@ -116,11 +99,9 @@ mod tests {
     use crate::rules::tests::{path, snapshot_with};
     use crate::snapshot::RepositorySnapshot;
 
-    /// A snapshot with `files` where `OLD_API_KEY` and `LEGACY_DB_URL` were removed from
-    /// `.env.example`.
-    /// Every line of every document that names a removed key predates its removal, except lines
-    /// that contain `new:`.
-    fn snapshot(files: &[(&str, &str)]) -> RepositorySnapshot {
+    const POST_REMOVAL_LINE_MARKER: &str = "new:";
+
+    fn snapshot_excluding_marked_post_removal_lines(files: &[(&str, &str)]) -> RepositorySnapshot {
         let mut snapshot = snapshot_with(files, &[]);
         let keys = ["OLD_API_KEY", "LEGACY_DB_URL"];
         let removed = keys
@@ -139,7 +120,7 @@ mod tests {
                 let lines = source
                     .lines()
                     .enumerate()
-                    .filter(|(_, line)| !line.contains("new:"))
+                    .filter(|(_, line)| !line.contains(POST_REMOVAL_LINE_MARKER))
                     .map(|(index, line)| {
                         let named = keys.into_iter().filter(|key| line.contains(key));
                         (index + 1, named.map(str::to_owned).collect())
@@ -153,7 +134,7 @@ mod tests {
     }
 
     fn run_doc_with(name: &str, source: &str, config: &Config) -> Vec<Diagnostic> {
-        let snapshot = snapshot(&[(name, source)]);
+        let snapshot = snapshot_excluding_marked_post_removal_lines(&[(name, source)]);
         analyze_document(&snapshot.documents[&path(name)], &snapshot, config)
     }
 
@@ -161,7 +142,6 @@ mod tests {
         run_doc_with("README.md", source, &Config::default())
     }
 
-    /// `(line, column, key)` of each finding.
     fn found(diagnostics: &[Diagnostic]) -> Vec<(usize, usize, &str)> {
         diagnostics
             .iter()
@@ -326,7 +306,7 @@ mod tests {
 
     #[test]
     fn identifiers_split_on_non_word_characters() {
-        let names: Vec<_> = identifiers("${A_B}=é1_x-Y").collect();
+        let names: Vec<_> = ascii_identifiers("${A_B}=é1_x-Y").collect();
         assert_eq!(names, [(2..5, "A_B"), (9..12, "1_x"), (13..14, "Y")]);
     }
 }

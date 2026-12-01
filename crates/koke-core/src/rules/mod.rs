@@ -16,11 +16,8 @@ const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so paths renamed 
     variables removed from env templates before the clone depth are not reported either. Fetch \
     full history (for example `fetch-depth: 0` in actions/checkout) for complete results.";
 
-/// Directories of test data. Markdown there is input to a test, often a sample README of some
-/// other project, not documentation of this repository.
 const FIXTURE_DIRS: [&str; 3] = ["fixtures", "__fixtures__", "testdata"];
 
-/// Whether `path` lies in a test data directory such as `fixtures/`.
 fn is_test_fixture(path: &RepoPath) -> bool {
     path.ancestors()
         .any(|dir| FIXTURE_DIRS.contains(&dir.file_name()))

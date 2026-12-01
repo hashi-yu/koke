@@ -797,9 +797,6 @@ fn stale_command_honors_exclude_suppression_and_rule_switch() {
     assert_eq!(code, 0, "{report}");
 }
 
-/// A repository whose `.env.example` once listed `OLD_API_KEY` and `LEGACY_DB_URL`, removed in
-/// the returned commit, and whose first commit also wrote `files`, so their lines predate the
-/// removal. `SENTRY_DSN` is commented out and `API_URL` changes value.
 fn repo_with_removed_env_keys(files: &[(&str, &str)]) -> (Fixture, String) {
     let repo = Fixture::repo();
     repo.write(
@@ -874,17 +871,14 @@ fn stale_env_ignores_lines_written_in_or_after_the_removing_commit() {
         "README.md",
         "Set `OLD_API_KEY`.\n\nSet `LEGACY_DB_URL`.\n",
     )]);
-    // The removing commit itself documents the old name.
     repo.write(".env.example", "API_URL=https://example.com\n");
     repo.write("docs/migrate.md", "Do not set `OLD_API_KEY` any more.\n");
     repo.commit("drop the remaining keys and explain why");
-    // A later commit rewrites one line that names a removed key.
     repo.write(
         "README.md",
         "Set `OLD_API_KEY`.\n\n`LEGACY_DB_URL` is gone; use `API_URL`.\n",
     );
     repo.commit("explain the removed database key");
-    // Uncommitted and untracked lines were written after every commit.
     repo.write("docs/notes.md", "`LEGACY_DB_URL` was removed.\n");
 
     let (code, report) = json_report(repo.root());
@@ -999,7 +993,6 @@ fn stale_env_ignores_removed_keys_that_files_other_than_markdown_still_name() {
         "src/config.ts",
         "export const url = process.env.LEGACY_DB_URL;\nconst OLD_API_KEY_V2 = 1;\n",
     );
-    // Untracked files that are not ignored count too.
     repo.write("scripts/setup.sh", "echo \"$OLD_API_KEY\"\n");
 
     let (code, report) = json_report(repo.root());
@@ -1009,4 +1002,15 @@ fn stale_env_ignores_removed_keys_that_files_other_than_markdown_still_name() {
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 1, "{report}");
     assert_eq!(env_keys(&report), ["OLD_API_KEY", "OLD_API_KEY"]);
+}
+
+#[test]
+fn stale_env_skips_when_another_env_template_is_not_utf8() {
+    let (repo, _) = repo_with_removed_env_keys(&[("README.md", "Set `OLD_API_KEY`.\n")]);
+    let other = repo.root().join("apps/web/.env.example");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, [0xff, 0xfe, b'O', b'L', b'D', b'=', b'1']).unwrap();
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
 }

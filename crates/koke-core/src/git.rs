@@ -193,23 +193,23 @@ pub struct RemovedEnvKey {
     pub commit: String,
 }
 
+type StaleLinesByLine = BTreeMap<usize, BTreeSet<String>>;
+type StaleLinesByDoc = BTreeMap<RepoPath, StaleLinesByLine>;
+
+const GIT_BINARY_SNIFF_BYTES: u64 = 8000;
+
 /// Environment variables that Git history shows were removed from an env template, that no live
 /// env template defines, even in a comment, and that no live file other than Markdown names,
 /// together with the Markdown lines that name them and that Git blame dates before the removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvKeyHistory {
     removed: BTreeMap<String, RemovedEnvKey>,
-    /// Document, then one-based line, then the removed keys that line names. A line last
-    /// changed in or after the removing commit, or not committed, is left out: its author knew.
-    stale_lines: BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>>,
+    stale_lines: StaleLinesByDoc,
 }
 
 impl EnvKeyHistory {
     #[must_use]
-    pub fn new(
-        removed: BTreeMap<String, RemovedEnvKey>,
-        stale_lines: BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>>,
-    ) -> Self {
+    pub fn new(removed: BTreeMap<String, RemovedEnvKey>, stale_lines: StaleLinesByDoc) -> Self {
         Self {
             removed,
             stale_lines,
@@ -248,16 +248,18 @@ impl EnvKeyHistory {
 /// at least one `_`. Single words such as `PORT` or `DEBUG` mean too many other things.
 #[must_use]
 pub fn is_env_key(name: &str) -> bool {
-    name.len() >= 3
-        && name.starts_with(|c: char| c.is_ascii_uppercase())
-        && name.contains('_')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    is_env_key_bytes(name.as_bytes())
 }
 
-/// The key that one env template line defines: `KEY=value`, `export KEY=value`, or the same
-/// commented out with `#`, which is how templates list optional variables.
+fn is_env_key_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0].is_ascii_uppercase()
+        && bytes.contains(&b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
 fn env_line_key(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let line = line.strip_prefix('#').map_or(line, str::trim_start);
@@ -309,7 +311,6 @@ pub fn parse_env_history_patch(
 
     let mut commit = None;
     let (mut removed, mut added) = (BTreeSet::new(), BTreeSet::new());
-    // Diff header lines such as `--- a/.env.example` come before the first hunk of each file.
     let mut in_hunk = false;
     for line in bytes.split(|&byte| byte == b'\n') {
         let line = String::from_utf8_lossy(line);
@@ -362,12 +363,17 @@ pub fn load_env_history<'a>(
     if history_state == HistoryState::NoGit || env_files.is_empty() || !has_commits() {
         return Ok(EnvKeyHistory::default());
     }
-    // An unreadable template contributes no live keys. It can only hide removals, never add one.
-    let live_keys: BTreeSet<String> = env_files
-        .iter()
-        .filter_map(|path| fs::read_to_string(root.join(path.as_str())).ok())
-        .flat_map(|source| parse_env_keys(&source))
-        .collect();
+    let mut live_keys = BTreeSet::new();
+    for path in env_files {
+        let full = root.join(path.as_str());
+        match fs::read_to_string(&full) {
+            Ok(source) => live_keys.extend(parse_env_keys(&source)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(EnvKeyHistory::default());
+            }
+            Err(source) => return Err(LoadError::Io { path: full, source }),
+        }
+    }
     let log = |env_file: &RepoPath| {
         git_stdout(
             root,
@@ -385,8 +391,6 @@ pub fn load_env_history<'a>(
             ],
         )
     };
-    // Monorepos have many templates, and each `git log --follow` walks all history, so run a
-    // batch of them at a time.
     let batch = std::thread::available_parallelism().map_or(4, usize::from);
     let mut history = BTreeMap::new();
     for files in env_files.chunks(batch) {
@@ -423,15 +427,12 @@ pub fn load_env_history<'a>(
     Ok(EnvKeyHistory::new(history, stale_lines))
 }
 
-/// The lines of `documents` that name a key in `history` and that `git blame` proves were last
-/// changed in a commit that does not contain the key's removal. Documents that blame cannot
-/// read, such as untracked ones, have no such lines.
 fn stale_lines<'a>(
     root: &Path,
     history: &BTreeMap<String, RemovedEnvKey>,
     documents: impl IntoIterator<Item = &'a RepoPath>,
-) -> BTreeMap<RepoPath, BTreeMap<usize, BTreeSet<String>>> {
-    let mut contains_removal: BTreeMap<(String, String), bool> = BTreeMap::new();
+) -> StaleLinesByDoc {
+    let mut ancestry_cache: BTreeMap<(String, String), Ancestry> = BTreeMap::new();
     let mut stale = BTreeMap::new();
     for doc in documents {
         let Ok(source) = fs::read_to_string(root.join(doc.as_str())) else {
@@ -441,7 +442,9 @@ fn stale_lines<'a>(
             .lines()
             .enumerate()
             .map(|(index, line)| {
-                let keys = words(line).filter(|word| history.contains_key(*word));
+                let keys = ascii_identifiers(line)
+                    .map(|(_, word)| word)
+                    .filter(|word| history.contains_key(*word));
                 (index + 1, keys.collect::<BTreeSet<_>>())
             })
             .filter(|(_, keys)| !keys.is_empty())
@@ -459,17 +462,17 @@ fn stale_lines<'a>(
             continue;
         }
         let blamed = parse_blame_porcelain(&output.stdout);
-        let mut doc_stale: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut doc_stale: StaleLinesByLine = BTreeMap::new();
         for (line, keys) in mentions {
             let Some(line_commit) = blamed.get(&line).filter(|c| !is_null_commit(c)) else {
                 continue;
             };
             for key in keys {
                 let removal = history[key].commit.clone();
-                let contained = *contains_removal
+                let relation = *ancestry_cache
                     .entry((removal.clone(), line_commit.clone()))
-                    .or_insert_with(|| is_ancestor(root, &removal, line_commit) != Some(false));
-                if !contained {
+                    .or_insert_with(|| ancestry(root, &removal, line_commit));
+                if relation == Ancestry::NotAncestor {
                     doc_stale.entry(line).or_default().insert(key.to_owned());
                 }
             }
@@ -481,13 +484,21 @@ fn stale_lines<'a>(
     stale
 }
 
-/// Whether `ancestor` is `commit` or one of its ancestors, or `None` when Git cannot tell.
-fn is_ancestor(root: &Path, ancestor: &str, commit: &str) -> Option<bool> {
-    let output = git(root, &["merge-base", "--is-ancestor", ancestor, commit]).ok()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ancestry {
+    Ancestor,
+    NotAncestor,
+    Unknown,
+}
+
+fn ancestry(root: &Path, ancestor: &str, commit: &str) -> Ancestry {
+    let Ok(output) = git(root, &["merge-base", "--is-ancestor", ancestor, commit]) else {
+        return Ancestry::Unknown;
+    };
     match output.status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        _ => None,
+        Some(0) => Ancestry::Ancestor,
+        Some(1) => Ancestry::NotAncestor,
+        _ => Ancestry::Unknown,
     }
 }
 
@@ -512,14 +523,23 @@ pub fn parse_blame_porcelain(bytes: &[u8]) -> BTreeMap<usize, String> {
         .collect()
 }
 
-/// Maximal runs of ASCII letters, digits, and `_` in `text`.
-fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| !word.is_empty())
+pub(crate) fn ascii_identifiers(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at + bytes[at..].iter().position(is_word)?;
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| !is_word(byte))
+            .map_or(bytes.len(), |length| start + length);
+        at = end;
+        Some((start..end, &text[start..end]))
+    })
 }
 
-/// The members of `keys` that some text file among `files` names as a whole word. Binary and
-/// unreadable files are skipped. Files are read on one thread per available core.
 fn named_in_files(
     root: &Path,
     files: &[&RepoPath],
@@ -531,8 +551,7 @@ fn named_in_files(
         };
         bytes
             .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-            // Every key starts with an upper-case letter.
-            .filter(|word| word.first().is_some_and(u8::is_ascii_uppercase))
+            .filter(|word| is_env_key_bytes(word))
             .filter_map(|word| std::str::from_utf8(word).ok())
             .filter(|word| keys.contains_key(*word))
             .map(str::to_owned)
@@ -558,12 +577,13 @@ fn named_in_files(
     })
 }
 
-/// The contents of the file at `path`, or `None` when it cannot be read or is binary: a NUL byte
-/// in the first 8000 bytes, the test Git uses. Binary files are not read past that prefix.
 fn read_text(path: &Path) -> Option<Vec<u8>> {
     let mut file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    (&mut file).take(8000).read_to_end(&mut bytes).ok()?;
+    (&mut file)
+        .take(GIT_BINARY_SNIFF_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -816,8 +836,6 @@ mod tests {
         }
     }
 
-    /// Encodes commits (newest first) the way `git log --follow --patch -U0` prints them, each
-    /// with one hunk of `-` and `+` lines.
     fn patch(commits: &[(&str, &[&str])]) -> Vec<u8> {
         let mut out = String::new();
         for (hash, lines) in commits {
@@ -857,8 +875,6 @@ mod tests {
 
     #[test]
     fn env_history_parses_real_git_output() {
-        // Captured from `git log --follow` on a repository that added three keys, removed two
-        // and changed a value, renamed `.env.example` to `.env.template`, and added a key.
         let bytes = b"COMMIT 4d203aacc326d77c4a6023ee9789084560364920\n\n\
             diff --git a/.env.template b/.env.template\nindex 6323006..fa03558 100644\n\
             --- a/.env.template\n+++ b/.env.template\n@@ -1,0 +2 @@ A_KEY=9\n+NEW_KEY=1\n\
@@ -961,8 +977,6 @@ mod tests {
 
     #[test]
     fn parses_real_blame_porcelain_output() {
-        // Captured from `git blame --porcelain -L 1,1 -L 3,3` with line 3 edited but not
-        // committed.
         let bytes = b"ae8aeefa2fd4b97fe93a49294af6992b879d0931 1 1 1\nauthor a\n\
             author-mail <a@b>\nauthor-time 1796145497\nauthor-tz +0900\ncommitter a\n\
             committer-mail <a@b>\ncommitter-time 1796145497\ncommitter-tz +0900\nsummary one\n\
