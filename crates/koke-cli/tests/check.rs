@@ -489,6 +489,29 @@ fn stale_path_ignores_placeholders_and_ambiguous_names() {
 }
 
 #[test]
+fn stale_path_ignores_paths_that_are_now_gitignored() {
+    let repo = Fixture::repo();
+    repo.write("dist/app.js", "built\n");
+    repo.write(".env", "KEY=1\n");
+    repo.commit("track build output");
+    repo.git(&["rm", "--quiet", "--cached", "dist/app.js", ".env"]);
+    repo.write(".gitignore", "dist/\n.env\n");
+    repo.write(
+        "README.md",
+        "The build writes `dist/app.js`. Put secrets in `.env`; [env](.env).\n",
+    );
+    repo.commit("stop tracking build output");
+    fs::remove_dir_all(repo.root().join("dist")).unwrap();
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": ".env"})]
+    );
+}
+
+#[test]
 fn stale_path_skips_changelogs_unless_configured() {
     let repo = Fixture::repo();
     repo.write("old.sh", "\n");

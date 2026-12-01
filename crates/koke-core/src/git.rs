@@ -1,9 +1,9 @@
 //! Git deletion and rename history for paths that no longer exist.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use crate::LoadError;
 use crate::types::{HistoryState, RepoPath};
@@ -20,6 +20,9 @@ pub enum PathHistory {
 }
 
 /// Latest known fate of every path that Git history shows was renamed or deleted.
+///
+/// [`load_git_history`] leaves out paths that `.gitignore` rules ignore now: a build output or
+/// `.env` file that was once committed and later ignored is absent on purpose.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitPathHistory(BTreeMap<RepoPath, PathHistory>);
 
@@ -115,7 +118,8 @@ fn record_rename(
     history.insert(old, fate);
 }
 
-/// Reads rename and deletion history for the repository containing `root`.
+/// Reads rename and deletion history for the repository containing `root`, without paths that
+/// are ignored now.
 ///
 /// Paths are relative to `root`, which may be a subdirectory of the work tree. A directory
 /// outside any work tree, or a machine without `git`, yields [`HistoryState::NoGit`]. A
@@ -164,21 +168,65 @@ pub fn load_git_history(
             "--format=%x00COMMIT%x00%H%x00",
         ],
     )?;
-    Ok((state, parse_name_status_z(&log, live_files)))
+    let mut history = parse_name_status_z(&log, live_files);
+    let ignored = ignored_paths(root, history.0.keys())?;
+    history.0.retain(|path, _| !ignored.contains(path));
+    Ok((state, history))
+}
+
+/// Returns the members of `paths` that `.gitignore` rules ignore.
+fn ignored_paths<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a RepoPath>,
+) -> Result<BTreeSet<RepoPath>, LoadError> {
+    const ARGS: [&str; 3] = ["check-ignore", "-z", "--stdin"];
+    let input: Vec<u8> = paths
+        .flat_map(|path| path.as_str().bytes().chain([0]))
+        .collect();
+    if input.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let spawn_error = |error: io::Error| git_error(&ARGS, error.to_string());
+    let mut child = git_command(root)
+        .args(ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // Write from another thread so a full stdout pipe cannot deadlock the two processes.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(&input));
+        child.wait_with_output()
+    })
+    .map_err(spawn_error)?;
+    // Exit status 1 means no path is ignored.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(git_error(&ARGS, stderr));
+    }
+    Ok(output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter_map(RepoPath::parse)
+        .collect())
+}
+
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root).args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "log.showSignature=false",
+    ]);
+    command
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "log.showSignature=false",
-        ])
-        .args(args)
-        .output()
+    git_command(root).args(args).output()
 }
 
 fn git_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>, LoadError> {
