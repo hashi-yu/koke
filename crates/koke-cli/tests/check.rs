@@ -1014,3 +1014,34 @@ fn stale_env_skips_when_another_env_template_is_not_utf8() {
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 0, "{report}");
 }
+
+#[test]
+fn stale_env_ignores_parallel_branch_note_after_merge() {
+    let repo = Fixture::repo();
+    repo.write(
+        ".env.example",
+        "API_URL=https://example.com\nOLD_API_KEY=secret\n",
+    );
+    repo.write("README.md", "# Project\n");
+    repo.commit("initial");
+
+    repo.git(&["checkout", "-b", "docs-note", "--quiet"]);
+    repo.write("docs/migrate.md", "Do not set `OLD_API_KEY`.\n");
+    repo.commit("add migration note on parallel branch");
+
+    repo.git(&["checkout", "main", "--quiet"]);
+    repo.write(".env.example", "API_URL=https://example.com\n");
+    repo.commit("remove old key on main");
+
+    repo.git(&[
+        "merge",
+        "--no-ff",
+        "--quiet",
+        "-m",
+        "merge docs",
+        "docs-note",
+    ]);
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}

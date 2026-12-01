@@ -469,10 +469,13 @@ fn stale_lines<'a>(
             };
             for key in keys {
                 let removal = history[key].commit.clone();
+                if line_commit == &removal {
+                    continue;
+                }
                 let relation = *ancestry_cache
-                    .entry((removal.clone(), line_commit.clone()))
-                    .or_insert_with(|| ancestry(root, &removal, line_commit));
-                if relation == Ancestry::NotAncestor {
+                    .entry((line_commit.clone(), removal.clone()))
+                    .or_insert_with(|| ancestry(root, line_commit, &removal));
+                if relation == Ancestry::Ancestor {
                     doc_stale.entry(line).or_default().insert(key.to_owned());
                 }
             }
