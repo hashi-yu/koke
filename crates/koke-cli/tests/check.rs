@@ -1374,9 +1374,14 @@ fn sarif_report(root: &Path, args: &[&str]) -> (i32, Value) {
     (output.status.code().unwrap(), log)
 }
 
-/// `(ruleId, uri, [startLine, startColumn, endLine, endColumn])` of each SARIF result, with
-/// `ruleIndex` checked against `tool.driver.rules`.
-fn sarif_results(log: &Value) -> Vec<(String, String, [u64; 4])> {
+#[derive(Debug, PartialEq, Eq)]
+struct SarifResultSummary {
+    rule_id: String,
+    uri: String,
+    region: [u64; 4],
+}
+
+fn checked_sarif_results(log: &Value) -> Vec<SarifResultSummary> {
     let run = &log["runs"][0];
     let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
     run["results"]
@@ -1390,18 +1395,25 @@ fn sarif_results(log: &Value) -> Vec<(String, String, [u64; 4])> {
             assert_ne!(result["message"]["text"], "");
             let location = &result["locations"][0]["physicalLocation"];
             let region = &location["region"];
-            let position = ["startLine", "startColumn", "endLine", "endColumn"]
-                .map(|key| region[key].as_u64().unwrap());
-            (
-                result["ruleId"].as_str().unwrap().to_owned(),
-                location["artifactLocation"]["uri"]
+            SarifResultSummary {
+                rule_id: result["ruleId"].as_str().unwrap().to_owned(),
+                uri: location["artifactLocation"]["uri"]
                     .as_str()
                     .unwrap()
                     .to_owned(),
-                position,
-            )
+                region: ["startLine", "startColumn", "endLine", "endColumn"]
+                    .map(|key| region[key].as_u64().unwrap()),
+            }
         })
         .collect()
+}
+
+fn summary(rule_id: &str, uri: &str, region: [u64; 4]) -> SarifResultSummary {
+    SarifResultSummary {
+        rule_id: rule_id.to_owned(),
+        uri: uri.to_owned(),
+        region,
+    }
 }
 
 #[test]
@@ -1450,15 +1462,29 @@ fn sarif_reports_every_rule_with_code_point_columns_and_encoded_uris() {
 
     let (code, log) = sarif_report(repo.root(), &[]);
     assert_eq!(code, 1, "{log}");
-    let uri = "my%20docs/read%20me.md".to_owned();
+    let uri = "my%20docs/read%20me.md";
     assert_eq!(
-        sarif_results(&log),
+        checked_sarif_results(&log),
         [
-            ("broken-link".to_owned(), uri.clone(), [3, 5, 3, 22]),
-            ("stale-path".to_owned(), uri.clone(), [5, 6, 5, 18]),
-            ("stale-command".to_owned(), uri.clone(), [8, 1, 8, 15]),
-            ("stale-env".to_owned(), uri, [11, 6, 11, 19]),
+            summary("broken-link", uri, [3, 5, 3, 22]),
+            summary("stale-path", uri, [5, 6, 5, 18]),
+            summary("stale-command", uri, [8, 1, 8, 15]),
+            summary("stale-env", uri, [11, 6, 11, 19]),
         ]
+    );
+}
+
+#[test]
+fn sarif_doubles_literal_braces_in_messages() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[brace](missing%7B0%7D.md)\n");
+    repo.commit("initial");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 1, "{log}");
+    assert_eq!(
+        log["runs"][0]["results"][0]["message"]["text"],
+        "link target `missing{{0}}.md` does not exist"
     );
 }
 
@@ -1502,12 +1528,8 @@ fn fix_with_sarif_reports_only_the_remaining_problems() {
     assert_eq!(code, 1, "{log}");
     assert_eq!(repo.read("README.md"), "[a](renamed.md) [b](gone.md)\n");
     assert_eq!(
-        sarif_results(&log),
-        [(
-            "broken-link".to_owned(),
-            "README.md".to_owned(),
-            [1, 17, 1, 29]
-        )]
+        checked_sarif_results(&log),
+        [summary("broken-link", "README.md", [1, 17, 1, 29])]
     );
 
     repo.write("README.md", "[a](old.md)\n");

@@ -97,6 +97,15 @@ pub struct SarifMessage {
     pub text: String,
 }
 
+impl SarifMessage {
+    /// SARIF 2.1.0 §3.11.5 reads `{n}` in `text` as a placeholder, so literal braces are doubled.
+    fn plain(text: &str) -> Self {
+        Self {
+            text: text.replace('{', "{{").replace('}', "}}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SarifLocation {
@@ -168,9 +177,7 @@ fn rule_descriptor(rule: RuleId) -> SarifReportingDescriptor {
     };
     SarifReportingDescriptor {
         id: rule.as_str(),
-        short_description: SarifMessage {
-            text: description.to_owned(),
-        },
+        short_description: SarifMessage::plain(description),
         default_configuration: SarifConfiguration { level: "error" },
     }
 }
@@ -187,9 +194,7 @@ fn result(diagnostic: &Diagnostic) -> SarifResult {
             Severity::Error => "error",
             Severity::Warning => "warning",
         },
-        message: SarifMessage {
-            text: diagnostic.message.clone(),
-        },
+        message: SarifMessage::plain(&diagnostic.message),
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation {
@@ -225,9 +230,7 @@ fn notification(warning: &ReportWarning) -> SarifNotification {
                 id: "shallow-git-history",
             },
             level: "warning",
-            message: SarifMessage {
-                text: message.clone(),
-            },
+            message: SarifMessage::plain(message),
         },
     }
 }
@@ -360,6 +363,27 @@ mod tests {
                 }}])
             );
         }
+    }
+
+    #[test]
+    fn literal_braces_in_messages_are_doubled() {
+        let mut diagnostic = diagnostic("a.md", RuleId::BrokenLink, (1, 1), (1, 2));
+        diagnostic.message = "link target `missing{0}.md` does not exist".to_owned();
+        let log = sarif(&report(
+            vec![ReportWarning::ShallowGitHistory {
+                message: "set {name} first".to_owned(),
+            }],
+            vec![diagnostic],
+        ));
+        let run = &log["runs"][0];
+        assert_eq!(
+            run["results"][0]["message"]["text"],
+            "link target `missing{{0}}.md` does not exist"
+        );
+        assert_eq!(
+            run["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"],
+            "set {{name}} first"
+        );
     }
 
     #[test]
