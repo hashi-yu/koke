@@ -139,15 +139,20 @@ fn missing_target(
     let (message, evidence, fix) = match snapshot.git_paths.get(&target) {
         Some(PathHistory::Renamed { to, commit }) => {
             let base_dir = doc.path.parent();
-            let new_path = if dest.path.starts_with('/') {
+            let mut new_path = if dest.path.starts_with('/') {
                 format!("/{to}")
             } else {
                 to.relative_to(base_dir.as_ref())
             };
-            let fix = link.dest_span.map(|span| TextEdit {
-                span,
-                replacement: encode_path(&new_path) + &dest.suffix(),
-            });
+            // Without `./`, `https:guide.md` would read as a URL.
+            if has_scheme(&new_path) {
+                new_path.insert_str(0, "./");
+            }
+            let replacement = encode_path(&new_path) + &dest.suffix();
+            let fix = link
+                .dest_span
+                .filter(|_| Destination::parse(&replacement).is_some())
+                .map(|span| TextEdit { span, replacement });
             (
                 format!("{noun} `{target}` was renamed to `{to}`"),
                 Evidence::PathRenamed {
@@ -185,12 +190,20 @@ fn missing_target(
     }
 }
 
-/// Percent-encodes the characters that would end or break a bare Markdown link destination.
+/// Percent-encodes the characters that would end, escape, or entity-decode in a bare Markdown
+/// link destination, or make it read as a placeholder.
 fn encode_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for c in path.chars() {
-        if matches!(c, ' ' | '(' | ')' | '<' | '>' | '#' | '?' | '%') {
-            let _ = write!(encoded, "%{:02X}", u32::from(c));
+        if matches!(
+            c,
+            ' ' | '(' | ')' | '<' | '>' | '{' | '}' | '#' | '?' | '%' | '&' | '\\' | '"' | '\''
+        ) || c.is_whitespace()
+            || c.is_control()
+        {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
         } else {
             encoded.push(c);
         }
@@ -432,6 +445,110 @@ mod tests {
         let diagnostics = check_file("docs/a.md", source, &[("new.md", "")], &history);
         let fix = diagnostics[0].fix.as_ref().unwrap();
         assert_eq!(apply(source, fix), "[a](/new.md)\n");
+    }
+
+    #[test]
+    fn renamed_target_fix_survives_markdown_escapes_and_entities() {
+        for (to, expected) in [
+            ("a&amp;b.md", "[a](a%26amp;b.md)\n"),
+            ("back\\slash.md", "[a](back%5Cslash.md)\n"),
+            ("it's \"q\".md", "[a](it%27s%20%22q%22.md)\n"),
+            ("tab\tnbsp\u{a0}.md", "[a](tab%09nbsp%C2%A0.md)\n"),
+            ("全角\u{3000}空白.md", "[a](全角%E3%80%80空白.md)\n"),
+        ] {
+            let history = [(
+                "old.md",
+                PathHistory::Renamed {
+                    to: path(to),
+                    commit: "c1".to_owned(),
+                },
+            )];
+            let files = [(to, "")];
+            let diagnostics = check_file("README.md", "[a](old.md)\n", &files, &history);
+            let fixed = apply("[a](old.md)\n", diagnostics[0].fix.as_ref().unwrap());
+            assert_eq!(fixed, expected, "{to:?}");
+            assert_eq!(
+                check_file("README.md", &fixed, &files, &history),
+                [],
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_target_fix_stays_a_local_link() {
+        for (doc, link, to, expected) in [
+            (
+                "README.md",
+                "old.md",
+                "https:guide.md",
+                "[a](./https:guide.md)\n",
+            ),
+            (
+                "README.md",
+                "old.md",
+                "mailto:notes.md",
+                "[a](./mailto:notes.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "old.md",
+                "docs/https:guide.md",
+                "[a](./https:guide.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "old.md",
+                "https:guide.md",
+                "[a](../https:guide.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "/old.md",
+                "https:guide.md",
+                "[a](/https:guide.md)\n",
+            ),
+            ("README.md", "old.md", "a{b}.md", "[a](a%7Bb%7D.md)\n"),
+        ] {
+            let source = format!("[a]({link})\n");
+            let old = RepoPath::join_relative(path(doc).parent().as_ref(), link).unwrap();
+            let history = [(
+                old.as_str(),
+                PathHistory::Renamed {
+                    to: path(to),
+                    commit: "c1".to_owned(),
+                },
+            )];
+            let diagnostics = check_file(doc, &source, &[(to, "")], &history);
+            let fixed = apply(&source, diagnostics[0].fix.as_ref().unwrap());
+            assert_eq!(fixed, expected, "{to:?}");
+            assert_eq!(
+                evidence(&check_file(doc, &fixed, &[], &[])),
+                [&missing(to)],
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_target_that_would_read_as_a_placeholder_gets_no_fix() {
+        let history = [(
+            "old.md",
+            PathHistory::Renamed {
+                to: path("docs/.../x.md"),
+                commit: "c1".to_owned(),
+            },
+        )];
+        let diagnostics = check_file("README.md", "[a](old.md)\n", &[], &history);
+        assert_eq!(
+            evidence(&diagnostics),
+            [&Evidence::PathRenamed {
+                old_path: path("old.md"),
+                new_path: path("docs/.../x.md"),
+                commit: "c1".to_owned(),
+            }]
+        );
+        assert_eq!(diagnostics[0].fix, None);
     }
 
     #[test]

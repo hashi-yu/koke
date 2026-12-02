@@ -25,6 +25,8 @@ pub struct RepositorySnapshot {
     pub live_dirs: BTreeSet<RepoPath>,
     /// Parsed `.md` and `.markdown` files that are valid UTF-8.
     pub documents: BTreeMap<RepoPath, ParsedDocument>,
+    /// The source each of `documents` was parsed from, which diagnostic spans address.
+    pub document_sources: BTreeMap<RepoPath, String>,
     pub manifests: ManifestIndex,
     pub history_state: HistoryState,
     pub git_paths: GitPathHistory,
@@ -52,6 +54,7 @@ pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot,
     let mut live_files = BTreeSet::new();
     let mut live_dirs = BTreeSet::new();
     let mut documents = BTreeMap::new();
+    let mut document_sources = BTreeMap::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -71,6 +74,7 @@ pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot,
             match fs::read_to_string(entry.path()) {
                 Ok(source) => {
                     documents.insert(path.clone(), parse_markdown(path.clone(), &source));
+                    document_sources.insert(path.clone(), source);
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
                 Err(source) => {
@@ -110,6 +114,7 @@ pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot,
         live_files,
         live_dirs,
         documents,
+        document_sources,
         manifests,
         history_state,
         git_paths,
@@ -194,6 +199,16 @@ mod tests {
                 "README.md",
                 "docs/guide.MARKDOWN"
             ]
+        );
+        assert_eq!(
+            snapshot.document_sources[&RepoPath::parse("docs/guide.MARKDOWN").unwrap()],
+            "[a](../README.md)\n"
+        );
+        assert!(
+            snapshot
+                .document_sources
+                .keys()
+                .eq(snapshot.documents.keys())
         );
         assert_eq!(snapshot.manifests, ManifestIndex::default());
     }

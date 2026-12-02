@@ -37,6 +37,10 @@ impl Fixture {
         fs::write(path, contents).unwrap();
     }
 
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.root().join(relative)).unwrap()
+    }
+
     fn git(&self, args: &[&str]) -> String {
         let output = hermetic(Command::new("git"))
             .args([
@@ -104,6 +108,12 @@ fn koke(root: &Path, args: &[&str]) -> Output {
 
 fn json_report(root: &Path) -> (i32, Value) {
     let output = koke(root, &["--format", "json"]);
+    let report = serde_json::from_slice(&output.stdout).unwrap();
+    (output.status.code().unwrap(), report)
+}
+
+fn json_fix_report(root: &Path) -> (i32, Value) {
+    let output = koke(root, &["--fix", "--format", "json"]);
     let report = serde_json::from_slice(&output.stdout).unwrap();
     (output.status.code().unwrap(), report)
 }
@@ -1044,4 +1054,302 @@ fn stale_env_ignores_parallel_branch_note_after_merge() {
 
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 0, "{report}");
+}
+
+fn repo_with_renames(readme: &str) -> Fixture {
+    let repo = Fixture::repo();
+    repo.write("docs/old.md", "# Old\n\n## Usage\n");
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write("README.md", readme);
+    repo.commit("initial");
+    repo.git(&["mv", "docs/old.md", "docs/new.md"]);
+    repo.git(&["mv", "src/old.rs", "src/main.rs"]);
+    repo.commit("rename");
+    repo
+}
+
+#[test]
+fn fix_rewrites_renamed_links_and_paths() {
+    let repo = repo_with_renames(
+        "# Project\n\nSee [usage](docs/old.md#usage) and [`src/old.rs`](src/old.rs).\n\n\
+         Start in `src/old.rs:3`.\n",
+    );
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout(&output),
+        "koke: applied 4 edits to 1 file; no problems remaining (2 Markdown files checked)\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        repo.read("README.md"),
+        "# Project\n\nSee [usage](docs/new.md#usage) and [`src/main.rs`](src/main.rs).\n\n\
+         Start in `src/main.rs:3`.\n"
+    );
+}
+
+#[test]
+fn fix_is_idempotent() {
+    let repo = repo_with_renames("[usage](docs/old.md#usage) `src/old.rs`\n");
+    assert_eq!(koke(repo.root(), &["--fix"]).status.code(), Some(0));
+    let fixed = repo.read("README.md");
+    assert_eq!(fixed, "[usage](docs/new.md#usage) `src/main.rs`\n");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    assert_eq!(report["diagnostics"], json!([]));
+    assert_eq!(repo.read("README.md"), fixed);
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        "koke: no problems found (2 Markdown files checked)\n"
+    );
+}
+
+#[test]
+fn fix_reports_problems_it_cannot_fix_at_their_new_position() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Old\n");
+    repo.write("gone.md", "# Gone\n");
+    repo.write("README.md", "[a](old.md) [b](gone.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "old.md", "renamed.md"]);
+    repo.git(&["rm", "--quiet", "gone.md"]);
+    let delete_commit = repo.commit("rename and delete");
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(repo.read("README.md"), "[a](renamed.md) [b](gone.md)\n");
+    let root = repo.root().display();
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{root}/README.md:1:17 [broken-link] link target `gone.md` was deleted\n  \
+             = deleted in {}\n\
+             koke: applied 1 edit to 1 file; 1 problem remaining in 1 file \
+             (2 Markdown files checked)\n",
+            &delete_commit[..7]
+        )
+    );
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).ends_with("\nkoke: 1 problem in 1 file (2 Markdown files checked)\n"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn fix_reports_a_heading_the_new_target_lacks() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Old\n");
+    repo.write("README.md", "[a](old.md#missing)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "old.md", "new.md"]);
+    repo.commit("rename");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(repo.read("README.md"), "[a](new.md#missing)\n");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 1, "modified_files": ["README.md"]})
+    );
+    assert_eq!(
+        evidence(&report),
+        [&json!({
+            "kind": "heading_missing",
+            "target_file": "new.md",
+            "anchor": "missing",
+            "suggestion": null,
+        })]
+    );
+}
+
+#[test]
+fn fix_keeps_multi_byte_text_intact() {
+    let repo = repo_with_renames("日本語の[リンク](docs/old.md)と`src/old.rs`です ✅\n");
+
+    assert_eq!(koke(repo.root(), &["--fix"]).status.code(), Some(0));
+    assert_eq!(
+        repo.read("README.md"),
+        "日本語の[リンク](docs/new.md)と`src/main.rs`です ✅\n"
+    );
+}
+
+#[test]
+fn fix_json_adds_fixes_to_the_report() {
+    let repo = repo_with_renames("[usage](docs/old.md) [gone](missing.md)\n");
+    repo.write("docs/guide.md", "Run `../src/old.rs`.\n");
+    repo.commit("add guide");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 2, "modified_files": ["README.md", "docs/guide.md"]})
+    );
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": "missing.md"})]
+    );
+    assert_eq!(report["checked_files"], 3);
+    assert_eq!(repo.read("docs/guide.md"), "Run `../src/main.rs`.\n");
+}
+
+#[test]
+fn json_output_shape_is_unchanged_without_fix() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "# Project\n");
+    repo.commit("initial");
+
+    let output = koke(repo.root(), &["--format", "json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        "{\n  \"history_state\": \"complete\",\n  \"checked_files\": 1,\n  \
+         \"warnings\": [],\n  \"diagnostics\": []\n}\n"
+    );
+
+    let output = koke(repo.root(), &["--fix", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        "{\n  \"history_state\": \"complete\",\n  \"checked_files\": 1,\n  \
+         \"warnings\": [],\n  \"diagnostics\": [],\n  \"fixes\": {\n    \
+         \"applied_edits\": 0,\n    \"modified_files\": []\n  }\n}\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_preserves_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = repo_with_renames("[usage](docs/old.md)\n");
+    let readme = repo.root().join("README.md");
+    fs::set_permissions(&readme, fs::Permissions::from_mode(0o640)).unwrap();
+
+    assert_eq!(koke(repo.root(), &["--fix"]).status.code(), Some(0));
+    assert_eq!(repo.read("README.md"), "[usage](docs/new.md)\n");
+    let mode = fs::metadata(&readme).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[test]
+fn fix_leaves_inline_code_it_cannot_respell_safely() {
+    let repo = Fixture::repo();
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write("README.md", "Run `src/old.rs`.\n");
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/a`b.rs"]);
+    repo.commit("rename");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "path `src/old.rs` was renamed to `src/a`b.rs`"
+    );
+    assert_eq!(diagnostics[0]["fix"], Value::Null);
+    assert_eq!(repo.read("README.md"), "Run `src/old.rs`.\n");
+
+    assert_eq!(json_fix_report(repo.root()), (code, report));
+    assert_eq!(repo.read("README.md"), "Run `src/old.rs`.\n");
+}
+
+#[test]
+fn fix_percent_encodes_characters_markdown_would_decode_in_a_link() {
+    let repo = Fixture::repo();
+    repo.write("docs/guide.md", "# Guide\n");
+    repo.write("README.md", "[guide](docs/guide.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "docs/guide.md", "docs/a&amp;b.md"]);
+    repo.commit("rename");
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(repo.read("README.md"), "[guide](docs/a%26amp;b.md)\n");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    assert_eq!(repo.read("README.md"), "[guide](docs/a%26amp;b.md)\n");
+}
+
+// Windows forbids `:` in file names.
+#[cfg(unix)]
+#[test]
+fn fix_keeps_a_link_to_a_scheme_like_file_name_local() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Guide\n");
+    repo.write("README.md", "[guide](old.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "--", "old.md", "https:guide.md"]);
+    repo.commit("rename");
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(repo.read("README.md"), "[guide](./https:guide.md)\n");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    assert_eq!(repo.read("README.md"), "[guide](./https:guide.md)\n");
+
+    fs::remove_file(repo.root().join("https:guide.md")).unwrap();
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": "https:guide.md"})]
+    );
+}
+
+#[test]
+fn fix_report_matches_an_immediate_check() {
+    let repo = Fixture::repo();
+    repo.write(".env.example", "OLD_API_KEY=\n");
+    repo.write("docs/old.md", "# Old\n");
+    repo.write(
+        "README.md",
+        "Set `OLD_API_KEY` as [setup](docs/old.md) says.\n",
+    );
+    repo.commit("initial");
+    repo.write(".env.example", "NEW_API_KEY=\n");
+    repo.git(&["mv", "docs/old.md", "docs/new.md"]);
+    repo.commit("rename setup and drop key");
+
+    let (fix_code, fix_report) = json_fix_report(repo.root());
+    assert_eq!(
+        repo.read("README.md"),
+        "Set `OLD_API_KEY` as [setup](docs/new.md) says.\n"
+    );
+    let (check_code, check_report) = json_report(repo.root());
+    assert_eq!(
+        (fix_code, &fix_report["diagnostics"]),
+        (check_code, &check_report["diagnostics"]),
+        "--fix: {fix_report}\ncheck: {check_report}"
+    );
+    assert_eq!((check_code, &check_report["diagnostics"]), (0, &json!([])));
 }
