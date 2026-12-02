@@ -188,7 +188,6 @@ impl Lsp {
             .expect("koke lsp sent nothing within the timeout")
     }
 
-    /// Returns the next message that `wanted` accepts, keeping the others in the backlog.
     fn next_matching(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
         let mut skipped = Vec::new();
         loop {
@@ -212,7 +211,6 @@ impl Lsp {
         (params["diagnostics"].clone(), params["version"].clone())
     }
 
-    /// Waits for the server to send a `method` request and answers it with a null result.
     fn answer_server_request(&mut self, method: &str) -> Value {
         let request = self
             .next_matching(|message| message["method"] == method && message.get("id").is_some());
@@ -495,10 +493,8 @@ fn did_change_rechecks_unsaved_text_without_touching_disk() {
     );
 }
 
-const REMOVALS_README: &str = "# Demo\n\nSet `OLD_API_KEY` first.\nCall `load_snapshot()`.\n";
+const REMOVALS_README: &str = "# Demo\n\n😀 Set `OLD_API_KEY` first.\n😀 Call `load_snapshot()`.\n";
 
-/// A repository whose README predates removing `OLD_API_KEY` from `.env.example` and
-/// `load_snapshot` from `src/lib.rs`.
 fn removals_repo() -> Repo {
     let repo = Repo::new();
     repo.write(".env.example", "OLD_API_KEY=\nPORT_NUMBER=\n");
@@ -524,14 +520,14 @@ fn unsaved_lines_inserted_above_keep_stale_env_and_stale_symbol_diagnostics() {
             diagnostic(
                 "stale-env",
                 "environment variable `OLD_API_KEY` was removed from `.env.example`",
-                (line, 4),
-                (line, 17),
+                (line, 7),
+                (line, 20),
             ),
             diagnostic(
                 "stale-symbol",
                 "symbol `load_snapshot` was removed from `src/lib.rs`",
-                (line + 1, 5),
-                (line + 1, 22),
+                (line + 1, 8),
+                (line + 1, 25),
             ),
         ])
     };

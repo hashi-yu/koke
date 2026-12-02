@@ -29,7 +29,7 @@ const SOURCE_EXTENSIONS: [(&str, SourceLanguage); 9] = [
     ("cjs", SourceLanguage::JavaScript),
 ];
 
-/// The lower-case file extensions [`SourceLanguage::from_path`] recognizes, in any case.
+/// The file extensions [`SourceLanguage::from_path`] recognizes, spelled in lower case.
 pub fn source_extensions() -> impl Iterator<Item = &'static str> {
     SOURCE_EXTENSIONS.iter().map(|(extension, _)| *extension)
 }

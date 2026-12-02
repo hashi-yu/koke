@@ -25,8 +25,8 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::convert::{ranges_overlap, span_to_lsp_range, to_lsp_diagnostic, to_quick_fix};
 
-/// Serves one client. Every handler holds `workspace` for its whole run, including reloads and
-/// publishing, so updates apply and publish in the order the handlers acquire it.
+/// Serves one client. Every handler that reads or changes `workspace` holds it through its
+/// reloads and publishing, so updates apply and publish in the order the handlers acquire it.
 pub struct Backend {
     client: Client,
     workspace: Mutex<Workspace>,
