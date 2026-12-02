@@ -276,8 +276,10 @@ pub fn extract_symbol_candidates(inline_code_text: &str) -> Vec<SymbolRef> {
         .map_or((text, false), |name| (name, true));
     let references = if text.contains("::") {
         path_references(text)
-    } else if let Some((owner, name)) = text.split_once(['.', '#']) {
-        let is_file_name = !called && looks_like_file_extension(name);
+    } else if let Some(at) = text.find(['.', '#']) {
+        let (owner, name) = (&text[..at], &text[at + 1..]);
+        let is_file_name =
+            !called && text[at..].starts_with('.') && looks_like_file_extension(name);
         if is_ascii_ident(owner) && is_ascii_ident(name) && !is_file_name {
             member_references(owner, name)
         } else {
@@ -645,6 +647,7 @@ mod tests {
                 vec![member("UserService", "createUser"), bare("UserService")],
             ),
             ("Client#fetchData", vec![member("Client", "fetchData")]),
+            ("OldStruct#render", vec![bare("OldStruct")]),
             (
                 "OtherClient.fetchData()",
                 vec![member("OtherClient", "fetchData"), bare("OtherClient")],
