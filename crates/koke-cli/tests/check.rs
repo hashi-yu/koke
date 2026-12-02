@@ -1294,6 +1294,38 @@ fn fix_percent_encodes_characters_markdown_would_decode_in_a_link() {
     assert_eq!(repo.read("README.md"), "[guide](docs/a%26amp;b.md)\n");
 }
 
+// Windows forbids `:` in file names.
+#[cfg(unix)]
+#[test]
+fn fix_keeps_a_link_to_a_scheme_like_file_name_local() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Guide\n");
+    repo.write("README.md", "[guide](old.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "--", "old.md", "https:guide.md"]);
+    repo.commit("rename");
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(repo.read("README.md"), "[guide](./https:guide.md)\n");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    assert_eq!(repo.read("README.md"), "[guide](./https:guide.md)\n");
+
+    fs::remove_file(repo.root().join("https:guide.md")).unwrap();
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [&json!({"kind": "link_target_missing", "target": "https:guide.md"})]
+    );
+}
+
 #[test]
 fn fix_report_matches_an_immediate_check() {
     let repo = Fixture::repo();

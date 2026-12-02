@@ -471,6 +471,82 @@ mod tests {
     }
 
     #[test]
+    fn renamed_target_fix_stays_a_local_link() {
+        for (doc, link, to, expected) in [
+            (
+                "README.md",
+                "old.md",
+                "https:guide.md",
+                "[a](./https:guide.md)\n",
+            ),
+            (
+                "README.md",
+                "old.md",
+                "mailto:notes.md",
+                "[a](./mailto:notes.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "old.md",
+                "docs/https:guide.md",
+                "[a](./https:guide.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "old.md",
+                "https:guide.md",
+                "[a](../https:guide.md)\n",
+            ),
+            (
+                "docs/a.md",
+                "/old.md",
+                "https:guide.md",
+                "[a](/https:guide.md)\n",
+            ),
+            ("README.md", "old.md", "a{b}.md", "[a](a%7Bb%7D.md)\n"),
+        ] {
+            let source = format!("[a]({link})\n");
+            let old = RepoPath::join_relative(path(doc).parent().as_ref(), link).unwrap();
+            let history = [(
+                old.as_str(),
+                PathHistory::Renamed {
+                    to: path(to),
+                    commit: "c1".to_owned(),
+                },
+            )];
+            let diagnostics = check_file(doc, &source, &[(to, "")], &history);
+            let fixed = apply(&source, diagnostics[0].fix.as_ref().unwrap());
+            assert_eq!(fixed, expected, "{to:?}");
+            assert_eq!(
+                evidence(&check_file(doc, &fixed, &[], &[])),
+                [&missing(to)],
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_target_that_would_read_as_a_placeholder_gets_no_fix() {
+        let history = [(
+            "old.md",
+            PathHistory::Renamed {
+                to: path("docs/.../x.md"),
+                commit: "c1".to_owned(),
+            },
+        )];
+        let diagnostics = check_file("README.md", "[a](old.md)\n", &[], &history);
+        assert_eq!(
+            evidence(&diagnostics),
+            [&Evidence::PathRenamed {
+                old_path: path("old.md"),
+                new_path: path("docs/.../x.md"),
+                commit: "c1".to_owned(),
+            }]
+        );
+        assert_eq!(diagnostics[0].fix, None);
+    }
+
+    #[test]
     fn deleted_target_gets_evidence_without_fix() {
         let history = [(
             "gone.md",
