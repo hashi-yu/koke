@@ -13,7 +13,7 @@ High-precision Markdown documentation rot checker — CLI + LSP.
 ## Usage
 
 ```bash
-koke check [PATH] [--format human|json] [--config <FILE>]
+koke check [PATH] [--format human|json] [--config <FILE>] [--fix]
 ```
 
 `koke check` checks every Markdown file under `PATH` (default `.`) with these rules:
@@ -24,6 +24,8 @@ koke check [PATH] [--format human|json] [--config <FILE>]
 - `stale-env`: environment variables in inline code and code blocks, such as `` `$OLD_API_KEY` ``, that Git history shows were removed from a `.env.example`, `.env.sample`, or `.env.template` file. A key is reported only when a commit removed it, no live template still defines it, even as a commented-out `# KEY=` line, and no file other than Markdown still names it, so a variable that code still reads is never reported. The line that names it must also be older than the removal: `git blame` must date it to a commit before the removing one, so a migration note written with or after the removal is not reported. Editing a value or commenting a key out is not a removal. Names without such history, such as `PATH` or `NODE_ENV`, are never reported, and neither are single words like `PORT`. `diff` and `patch` blocks and Markdown under `fixtures/` or `testdata/` are skipped.
 
 Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/O error.
+
+`--fix` rewrites in place every link and path whose target Git history shows was renamed, then reports the problems that remain. The exit code reflects those remaining problems. Each file is replaced atomically and keeps its permissions, and no file is written if any fix does not apply cleanly. A second run changes nothing. With `--format json`, the report gains a `fixes` field with `applied_edits` and `modified_files`.
 
 Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link stale-path -->`. A comment directly above a code block's opening fence silences the whole block.
 
