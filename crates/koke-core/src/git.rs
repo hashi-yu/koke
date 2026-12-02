@@ -8,6 +8,10 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::LoadError;
+use crate::markdown::ParsedDocument;
+use crate::symbols::{
+    SOURCE_PATHSPECS, SourceLanguage, extract_defined_symbols, extract_symbol_candidates,
+};
 use crate::types::{HistoryState, RepoPath};
 
 const COMMIT_MARKER: &[u8] = b"COMMIT";
@@ -198,48 +202,65 @@ type StaleLinesByDoc = BTreeMap<RepoPath, StaleLinesByLine>;
 
 const GIT_BINARY_SNIFF_BYTES: u64 = 8000;
 
-/// Environment variables that Git history shows were removed from an env template, that no live
-/// env template defines, even in a comment, and that no live file other than Markdown names,
-/// together with the Markdown lines that name them and that Git blame dates before the removal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EnvKeyHistory {
-    removed: BTreeMap<String, RemovedEnvKey>,
+/// Names that Git history shows were removed, each with the removal `R` that proves it, together
+/// with the Markdown lines that name them and that Git blame dates before the removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalHistory<R> {
+    removed: BTreeMap<String, R>,
     stale_lines: StaleLinesByDoc,
 }
 
-impl EnvKeyHistory {
+/// Environment variables that Git history shows were removed from an env template, that no live
+/// env template defines, even in a comment, and that no live file other than Markdown names.
+pub type EnvKeyHistory = RemovalHistory<RemovedEnvKey>;
+
+/// Code symbols whose definition Git history shows was removed from a source file, and that no
+/// live file other than Markdown names.
+pub type SymbolHistory = RemovalHistory<RemovedSymbol>;
+
+impl<R> Default for RemovalHistory<R> {
+    fn default() -> Self {
+        Self {
+            removed: BTreeMap::new(),
+            stale_lines: BTreeMap::new(),
+        }
+    }
+}
+
+impl<R> RemovalHistory<R> {
     #[must_use]
-    pub fn new(removed: BTreeMap<String, RemovedEnvKey>, stale_lines: StaleLinesByDoc) -> Self {
+    pub fn new(removed: BTreeMap<String, R>, stale_lines: StaleLinesByDoc) -> Self {
         Self {
             removed,
             stale_lines,
         }
     }
 
-    /// Returns where and when `key` was removed, if history records it.
+    /// Returns where and when `name` was removed, if history records it.
     #[must_use]
-    pub fn get(&self, key: &str) -> Option<&RemovedEnvKey> {
-        self.removed.get(key)
+    pub fn get(&self, name: &str) -> Option<&R> {
+        self.removed.get(name)
     }
 
-    /// Returns whether no document line names a key that was removed after the line was written.
+    /// Returns whether no document line names a name that was removed after the line was
+    /// written.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.stale_lines.is_empty()
     }
 
-    /// Returns whether one of `lines` of `doc` names `key` and was last changed before `key`
+    /// Returns whether one of `lines` of `doc` names `name` and was last changed before `name`
     /// was removed.
     #[must_use]
     pub fn predates_removal(
         &self,
         doc: &RepoPath,
         lines: RangeInclusive<usize>,
-        key: &str,
+        name: &str,
     ) -> bool {
         self.stale_lines
             .get(doc)
-            .is_some_and(|stale| stale.range(lines).any(|(_, keys)| keys.contains(key)))
+            .is_some_and(|stale| stale.range(lines).any(|(_, names)| names.contains(name)))
     }
 }
 
@@ -391,45 +412,237 @@ pub fn load_env_history<'a>(
             ],
         )
     };
-    let batch = std::thread::available_parallelism().map_or(4, usize::from);
     let mut history = BTreeMap::new();
-    for files in env_files.chunks(batch) {
-        let logs: Vec<Result<Vec<u8>, LoadError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .iter()
-                .map(|env_file| scope.spawn(move || log(env_file)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        });
-        for (env_file, log) in files.iter().zip(logs) {
-            for (key, removal) in parse_env_history_patch(env_file, &log?, &live_keys) {
-                history.entry(key).or_insert(removal);
-            }
+    for (env_file, log) in env_files.iter().zip(parallel_map(env_files, log)) {
+        for (key, removal) in parse_env_history_patch(env_file, &log?, &live_keys) {
+            history.entry(key).or_insert(removal);
         }
     }
     if history.is_empty() {
         return Ok(EnvKeyHistory::default());
     }
     let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
-    let named = named_in_files(root, &other_files, &history);
+    let named = named_in_files(root, &other_files, |word| history.contains_key(word));
     history.retain(|key, _| !named.contains(key));
     if history.is_empty() {
         return Ok(EnvKeyHistory::default());
     }
-    let stale_lines = stale_lines(root, &history, documents);
+    let stale_lines = stale_lines(root, &history, |removed| &removed.commit, documents);
     Ok(EnvKeyHistory::new(history, stale_lines))
 }
 
-fn stale_lines<'a>(
+/// The commit that removed a symbol's definition from a source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedSymbol {
+    /// The file that defined the symbol before `commit`, under the name it had then.
+    pub source_file: RepoPath,
+    pub commit: String,
+}
+
+/// How many commits that change a symbol's occurrence count [`load_symbol_history`] inspects.
+const SYMBOL_COMMIT_LIMIT: &str = "--max-count=20";
+
+/// Reads which symbols that `documents` name in inline code lost their definition in a Rust,
+/// TypeScript, or JavaScript file over Git history, then the lines of `documents` that name one
+/// of them and that `git blame` dates before its removal.
+///
+/// A symbol that one of `other_files` still names is dropped before Git runs, which covers live,
+/// moved, generated, and external symbols that code still uses. The snapshot passes every live
+/// file except Markdown as `other_files`, and the Markdown files that `stale-symbol` checks as
+/// `documents`. For each remaining symbol, the newest of the last 20 commits whose diff changes
+/// how often the name occurs and in whose parent a source file defines it, while the commit
+/// deletes that file or leaves it without the definition, is its removal. Comments, strings,
+/// and call sites are not definitions, so removing only those is not a removal.
+///
+/// Returns empty history without running Git when there is no repository or no candidate.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Git`] when a history query fails.
+pub fn load_symbol_history<'a>(
     root: &Path,
-    history: &BTreeMap<String, RemovedEnvKey>,
+    history_state: HistoryState,
+    other_files: impl IntoIterator<Item = &'a RepoPath>,
+    documents: impl IntoIterator<Item = &'a ParsedDocument>,
+) -> Result<SymbolHistory, LoadError> {
+    let has_commits = || {
+        git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])
+            .is_ok_and(|output| output.status.success())
+    };
+    if history_state == HistoryState::NoGit || !has_commits() {
+        return Ok(SymbolHistory::default());
+    }
+    let documents: Vec<&ParsedDocument> = documents.into_iter().collect();
+    let candidates: BTreeSet<&str> = documents
+        .iter()
+        .flat_map(|doc| &doc.inline_codes)
+        .flat_map(|code| extract_symbol_candidates(&code.text))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(SymbolHistory::default());
+    }
+    let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
+    let named = named_in_files(root, &other_files, |word| candidates.contains(word));
+    let candidates: Vec<&str> = candidates
+        .into_iter()
+        .filter(|symbol| !named.contains(*symbol))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(SymbolHistory::default());
+    }
+    let prefix = git_stdout(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = String::from_utf8_lossy(prefix.trim_ascii_end());
+    let removals = parallel_map(&candidates, |symbol| symbol_removal(root, &prefix, symbol));
+    let mut history = BTreeMap::new();
+    for (symbol, removal) in candidates.into_iter().zip(removals) {
+        if let Some(removal) = removal? {
+            history.insert(symbol.to_owned(), removal);
+        }
+    }
+    if history.is_empty() {
+        return Ok(SymbolHistory::default());
+    }
+    let paths = documents.iter().map(|doc| &doc.path);
+    let stale_lines = stale_lines(root, &history, |removed| &removed.commit, paths);
+    Ok(SymbolHistory::new(history, stale_lines))
+}
+
+/// Finds the newest commit that removed a definition of `symbol` from a source file.
+/// `prefix` is the path from the work tree root to `root`, which `git cat-file` needs.
+fn symbol_removal(
+    root: &Path,
+    prefix: &str,
+    symbol: &str,
+) -> Result<Option<RemovedSymbol>, LoadError> {
+    let pickaxe = format!("-S{symbol}");
+    let mut args = vec![
+        "log",
+        "--relative",
+        "--no-merges",
+        "--name-status",
+        "-M",
+        "-z",
+        "--no-color",
+        "--format=%x00COMMIT%x00%H%x00",
+        SYMBOL_COMMIT_LIMIT,
+        &pickaxe,
+        "--",
+    ];
+    args.extend(SOURCE_PATHSPECS);
+    let log = git_stdout(root, &args)?;
+    // A root commit has no parent and a shallow boundary hides it, so its blob cannot be read.
+    let defines = |rev: &str, path: &RepoPath| -> Option<bool> {
+        let lang = SourceLanguage::from_path(path)?;
+        let output = git(
+            root,
+            &["cat-file", "blob", &format!("{rev}:{prefix}{path}")],
+        )
+        .ok()?;
+        let source = String::from_utf8(output.stdout).ok()?;
+        output
+            .status
+            .success()
+            .then(|| extract_defined_symbols(lang, &source).contains(symbol))
+    };
+    for change in parse_source_changes(&log) {
+        if defines(&format!("{}^", change.commit), &change.before) != Some(true) {
+            continue;
+        }
+        let removed = match &change.after {
+            None => true,
+            Some(after) => defines(&change.commit, after) == Some(false),
+        };
+        if removed {
+            return Ok(Some(RemovedSymbol {
+                source_file: change.before,
+                commit: change.commit,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// A source file that a commit modified, renamed, or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceChange {
+    commit: String,
+    /// The path in the commit's parent.
+    before: RepoPath,
+    /// The path in the commit, or `None` when the commit deleted the file.
+    after: Option<RepoPath>,
+}
+
+/// Parses `git log --name-status -M -z --format=%x00COMMIT%x00%H%x00` output into modified,
+/// renamed, and deleted files, newest commit first. Added and copied files are skipped.
+fn parse_source_changes(bytes: &[u8]) -> Vec<SourceChange> {
+    let mut changes = Vec::new();
+    let mut tokens = bytes.split(|&byte| byte == 0);
+    let mut commit: Option<String> = None;
+    while let Some(token) = tokens.next() {
+        let status = token.strip_prefix(b"\n").unwrap_or(token);
+        let (before, after) = match status {
+            [] => continue,
+            COMMIT_MARKER => {
+                commit = tokens
+                    .next()
+                    .and_then(|hash| std::str::from_utf8(hash).ok())
+                    .map(str::to_owned);
+                continue;
+            }
+            [b'R' | b'C', ..] => {
+                let (old, new) = (next_path(&mut tokens), next_path(&mut tokens));
+                match (status[0], old, new) {
+                    (b'R', Some(old), Some(new)) => (old, Some(new)),
+                    _ => continue,
+                }
+            }
+            _ => match (status, next_path(&mut tokens)) {
+                (b"M", Some(path)) => (path.clone(), Some(path)),
+                (b"D", Some(path)) => (path, None),
+                _ => continue,
+            },
+        };
+        if let Some(commit) = &commit {
+            changes.push(SourceChange {
+                commit: commit.clone(),
+                before,
+                after,
+            });
+        }
+    }
+    changes
+}
+
+/// Runs `f` on every item, as many at a time as the machine has cores, and returns the results
+/// in order.
+fn parallel_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let batch = std::thread::available_parallelism().map_or(4, usize::from);
+    let f = &f;
+    items
+        .chunks(batch)
+        .flat_map(|chunk| {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|item| scope.spawn(move || f(item)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+fn stale_lines<'a, R>(
+    root: &Path,
+    history: &BTreeMap<String, R>,
+    commit_of: impl Fn(&R) -> &str,
     documents: impl IntoIterator<Item = &'a RepoPath>,
 ) -> StaleLinesByDoc {
     let mut ancestry_cache: BTreeMap<(String, String), Ancestry> = BTreeMap::new();
@@ -468,13 +681,13 @@ fn stale_lines<'a>(
                 continue;
             };
             for key in keys {
-                let removal = history[key].commit.clone();
-                if line_commit == &removal {
+                let removal = commit_of(&history[key]);
+                if line_commit == removal {
                     continue;
                 }
                 let relation = *ancestry_cache
-                    .entry((line_commit.clone(), removal.clone()))
-                    .or_insert_with(|| ancestry(root, line_commit, &removal));
+                    .entry((line_commit.clone(), removal.to_owned()))
+                    .or_insert_with(|| ancestry(root, line_commit, removal));
                 if relation == Ancestry::Ancestor {
                     doc_stale.entry(line).or_default().insert(key.to_owned());
                 }
@@ -543,10 +756,12 @@ pub(crate) fn ascii_identifiers(
     })
 }
 
+/// The words of the text files among `files` for which `is_name` holds. A word is a run of
+/// ASCII letters, digits, and `_`.
 fn named_in_files(
     root: &Path,
     files: &[&RepoPath],
-    keys: &BTreeMap<String, RemovedEnvKey>,
+    is_name: impl Fn(&str) -> bool + Sync,
 ) -> BTreeSet<String> {
     let named_in = |file: &RepoPath| -> BTreeSet<String> {
         let Some(bytes) = read_text(&root.join(file.as_str())) else {
@@ -554,9 +769,9 @@ fn named_in_files(
         };
         bytes
             .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-            .filter(|word| is_env_key_bytes(word))
+            .filter(|word| !word.is_empty())
             .filter_map(|word| std::str::from_utf8(word).ok())
-            .filter(|word| keys.contains_key(*word))
+            .filter(|word| is_name(word))
             .map(str::to_owned)
             .collect()
     };
@@ -975,7 +1190,41 @@ mod tests {
             .collect();
         let files = [path("a.ts"), path("b.bin"), path("missing.ts")];
         let files: Vec<&RepoPath> = files.iter().collect();
-        assert_eq!(named_in_files(root, &files, &removed), keys(&["OLD_KEY"]));
+        assert_eq!(
+            named_in_files(root, &files, |word| removed.contains_key(word)),
+            keys(&["OLD_KEY"])
+        );
+    }
+
+    #[test]
+    fn source_changes_keep_modifications_renames_and_deletions() {
+        let bytes = log(&[
+            (
+                "c2",
+                &[
+                    &["M", "src/lib.rs"],
+                    &["A", "src/new.rs"],
+                    &["R087", "src/old.ts", "src/new.ts"],
+                    &["C100", "a.js", "b.js"],
+                    &["D", "web/app.jsx"],
+                ],
+            ),
+            ("c1", &[&["T", "x.rs"], &["M", "y.rs"]]),
+        ]);
+        let change = |commit: &str, before: &str, after: Option<&str>| SourceChange {
+            commit: commit.to_owned(),
+            before: path(before),
+            after: after.map(path),
+        };
+        assert_eq!(
+            parse_source_changes(&bytes),
+            [
+                change("c2", "src/lib.rs", Some("src/lib.rs")),
+                change("c2", "src/old.ts", Some("src/new.ts")),
+                change("c2", "web/app.jsx", None),
+                change("c1", "y.rs", Some("y.rs")),
+            ]
+        );
     }
 
     #[test]
