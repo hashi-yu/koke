@@ -8,8 +8,12 @@ description = "Language Server for koke, a high-precision Markdown documentation
 
 [dependencies]
 koke-core.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
+tower = { version = "0.4.13", default-features = false }
 tower-lsp = "0.20.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true
