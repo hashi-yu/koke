@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod rules;
 pub mod sarif;
 pub mod snapshot;
+pub mod symbols;
 pub mod types;
 
 /// Failure to read the repository at the loader boundary.
