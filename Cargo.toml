@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/koke-core",
     "crates/koke-cli",
+    "crates/koke-lsp",
 ]
 
 [workspace.package]
@@ -13,6 +14,7 @@ repository = "https://github.com/hashi-yu/koke"
 
 [workspace.dependencies]
 koke-core = { path = "crates/koke-core" }
+koke-lsp = { path = "crates/koke-lsp" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

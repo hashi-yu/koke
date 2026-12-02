@@ -49,6 +49,12 @@ enum Command {
         #[arg(long)]
         fix: bool,
     },
+    /// Run the Language Server over stdin and stdout.
+    ///
+    /// Publishes diagnostics for Markdown files open in the editor as they are opened, edited,
+    /// and saved, and offers Quick Fixes for renamed link targets and paths. The first local
+    /// workspace folder, else `rootUri`, is the repository root, and its `koke.toml` applies.
+    Lsp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -59,19 +65,28 @@ enum Format {
 }
 
 fn main() -> ExitCode {
-    let Command::Check {
-        path,
-        format,
-        config,
-        fix,
-    } = Cli::parse().command;
-    match check(&path, format, config.as_deref(), fix) {
-        Ok(report) if report.diagnostics.is_empty() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::from(1),
-        Err(error) => {
-            eprintln!("koke: error: {error}");
-            ExitCode::from(2)
-        }
+    match Cli::parse().command {
+        Command::Check {
+            path,
+            format,
+            config,
+            fix,
+        } => match check(&path, format, config.as_deref(), fix) {
+            Ok(report) if report.diagnostics.is_empty() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::from(1),
+            Err(error) => {
+                eprintln!("koke: error: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Command::Lsp => match koke_lsp::run_stdio() {
+            Ok(koke_lsp::ExitStatus::Clean) => ExitCode::SUCCESS,
+            Ok(koke_lsp::ExitStatus::ExitedWithoutShutdown) => ExitCode::from(1),
+            Err(error) => {
+                eprintln!("koke: error: {error}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
 

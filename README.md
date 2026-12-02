@@ -8,7 +8,7 @@ High-precision Markdown documentation rot checker — CLI + LSP.
 
 - **Zero false positives first**: Cross-reference live files, manifests, and Git history (deleted/renamed paths) so placeholder examples like `path/to/file.ts` are never falsely flagged.
 - **Multi-language & lightweight**: Works across polyglot repositories without invoking heavy language compilers.
-- **LSP-ready core**: Analysis engine (`koke-core`) is decoupled from CLI I/O (`koke-cli`) to power future Language Server integration (`koke-lsp`).
+- **One core, two front ends**: The analysis engine (`koke-core`) is decoupled from I/O, so the CLI (`koke-cli`) and the Language Server (`koke-lsp`) report the same diagnostics.
 
 ## Usage
 
@@ -68,10 +68,47 @@ exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
 
 Patterns follow `.gitignore` conventions and ignore case. A pattern without a `/` (other than a trailing one) matches a name at any depth, so `CHANGELOG.md` also matches `crates/core/CHANGELOG.md`. A pattern that matches a directory matches every path below it.
 
+## Editor Integration (LSP)
+
+`koke lsp` runs a Language Server over stdin and stdout. koke ships no editor extension: configure an editor that can start any language server command to run `koke lsp` for Markdown files.
+
+- Opening or editing a Markdown file checks the unsaved text and publishes diagnostics for it.
+- Saving a Markdown file rereads `koke.toml`, the repository's files, and Git history, then re-checks every open Markdown file.
+- When the editor supports dynamic file watching, a change to `koke.toml`, Markdown, manifests, env templates, or source files, or a created or deleted file, does the same without a save. A Git commit alone changes only `.git/`, so it shows up after the next save or file change. Without file watching, other repository changes, such as a renamed heading in another file, show up after the next save.
+- Each diagnostic with a safe fix, such as a link or path whose target was renamed, offers a preferred Quick Fix that replaces it with the new path.
+
+The server treats the editor's first local workspace folder, or its `rootUri` when it sends no folder, as the repository root and applies its `koke.toml`. It ignores files outside that folder. Diagnostic ranges count UTF-16 code units, as the protocol requires.
+
+Neovim 0.11 or later, in `init.lua`:
+
+```lua
+vim.lsp.config('koke', {
+  cmd = { 'koke', 'lsp' },
+  filetypes = { 'markdown' },
+  root_markers = { 'koke.toml', '.git' },
+})
+vim.lsp.enable('koke')
+```
+
+Helix, in `languages.toml`:
+
+```toml
+[language-server.koke]
+command = "koke"
+args = ["lsp"]
+
+[[language]]
+name = "markdown"
+language-servers = ["marksman", "koke"]
+```
+
+Zed's documentation describes adding a new language server only through a Zed extension, and koke does not ship one yet.
+
 ## Workspace Layout
 
 - `crates/koke-core` — Pure analysis engine, repository indexers, rules, and diagnostics
 - `crates/koke-cli` — Command-line interface (`koke`)
+- `crates/koke-lsp` — Language Server (`koke lsp`)
 
 ## Development
 
