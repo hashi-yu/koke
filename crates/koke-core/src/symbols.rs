@@ -1,7 +1,7 @@
 //! Code symbols: the definitions a Rust, TypeScript, or JavaScript source file contains, read
-//! with Tree-sitter, and the symbol names a Markdown inline code span refers to.
+//! with Tree-sitter, and the symbol references a Markdown inline code span makes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tree_sitter::{Language, Node, Parser};
@@ -17,23 +17,34 @@ pub enum SourceLanguage {
     JavaScript,
 }
 
-/// Glob pathspecs for every file extension [`SourceLanguage::from_path`] recognizes.
-pub const SOURCE_PATHSPECS: [&str; 9] = [
-    "*.rs", "*.ts", "*.tsx", "*.js", "*.jsx", "*.mts", "*.cts", "*.mjs", "*.cjs",
+const SOURCE_EXTENSIONS: [(&str, SourceLanguage); 9] = [
+    ("rs", SourceLanguage::Rust),
+    ("ts", SourceLanguage::TypeScript),
+    ("mts", SourceLanguage::TypeScript),
+    ("cts", SourceLanguage::TypeScript),
+    ("tsx", SourceLanguage::Tsx),
+    ("js", SourceLanguage::JavaScript),
+    ("jsx", SourceLanguage::JavaScript),
+    ("mjs", SourceLanguage::JavaScript),
+    ("cjs", SourceLanguage::JavaScript),
 ];
+
+/// Git pathspecs that match every file [`SourceLanguage::from_path`] recognizes, in any case.
+pub fn source_pathspecs() -> impl Iterator<Item = String> {
+    SOURCE_EXTENSIONS
+        .iter()
+        .map(|(extension, _)| format!(":(icase)*.{extension}"))
+}
 
 impl SourceLanguage {
     /// Returns the language of `path` by its extension, compared case-insensitively.
     #[must_use]
     pub fn from_path(path: &RepoPath) -> Option<Self> {
         let extension = Path::new(path.file_name()).extension()?.to_str()?;
-        match extension.to_ascii_lowercase().as_str() {
-            "rs" => Some(Self::Rust),
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
-            _ => None,
-        }
+        SOURCE_EXTENSIONS
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+            .map(|&(_, lang)| lang)
     }
 
     fn grammar(self) -> Language {
@@ -79,22 +90,66 @@ impl SourceLanguage {
     }
 }
 
-/// Names of the functions, methods, types, constants, modules, and macros that `source`
-/// defines, plus `const`, `let`, and `var` bindings at the top level of a TypeScript or
-/// JavaScript module. Locals inside function bodies are left out. Parts that do not parse are
-/// skipped, so a definition in them may be missed.
+/// A symbol that inline code refers to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SymbolRef {
+    /// A name on its own, such as `load_snapshot`, or the owner in `OldStruct::new()`.
+    Bare(String),
+    /// A member of a named owner, such as `ActualClient.fetchData()`, `ActualClient#fetchData`,
+    /// or `OldStruct::build_report()`.
+    Member { owner: String, name: String },
+}
+
+impl SymbolRef {
+    /// The identifier that code spells where it uses this symbol.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Bare(name) | Self::Member { name, .. } => name,
+        }
+    }
+}
+
+/// The definitions in one source file: every name, and the members of each impl, trait, mod,
+/// class, interface, and namespace by owner name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefinedSymbols {
+    names: BTreeSet<String>,
+    members: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl DefinedSymbols {
+    #[must_use]
+    pub fn contains(&self, reference: &SymbolRef) -> bool {
+        match reference {
+            SymbolRef::Bare(name) => self.names.contains(name),
+            SymbolRef::Member { owner, name } => self
+                .members
+                .get(owner)
+                .is_some_and(|names| names.contains(name)),
+        }
+    }
+}
+
+/// The functions, methods, types, constants, modules, and macros that `source` defines, plus
+/// `const`, `let`, and `var` bindings at the top level of a TypeScript or JavaScript module or
+/// exported from it. A definition directly inside a Rust `impl`, `trait`, or `mod`, or a
+/// TypeScript or JavaScript class, interface, or namespace, is also a member of it: `impl<T>
+/// Trait for path::OldStruct<T>` owns its items as `OldStruct`, and `namespace A.B` as `B`.
+/// Locals inside function bodies are left out. Parts that do not parse are skipped, so a
+/// definition in them may be missed.
 ///
 /// # Panics
 ///
 /// Panics if a bundled grammar does not match the linked Tree-sitter runtime, which tests rule
 /// out.
 #[must_use]
-pub fn extract_defined_symbols(lang: SourceLanguage, source: &str) -> BTreeSet<String> {
+pub fn extract_defined_symbols(lang: SourceLanguage, source: &str) -> DefinedSymbols {
     let mut parser = Parser::new();
     parser
         .set_language(&lang.grammar())
         .expect("bundled grammars match the Tree-sitter runtime");
-    let mut symbols = BTreeSet::new();
+    let mut symbols = DefinedSymbols::default();
     let Some(tree) = parser.parse(source, None) else {
         return symbols;
     };
@@ -105,7 +160,11 @@ pub fn extract_defined_symbols(lang: SourceLanguage, source: &str) -> BTreeSet<S
         if kinds.contains(&node.kind())
             && let Some(name) = definition_name(node, source)
         {
-            symbols.insert(name.to_owned());
+            if let Some(owner) = owner_name(node, source) {
+                let members = symbols.members.entry(owner.to_owned()).or_default();
+                members.insert(name.to_owned());
+            }
+            symbols.names.insert(name.to_owned());
         }
         if cursor.goto_first_child() {
             continue;
@@ -119,21 +178,19 @@ pub fn extract_defined_symbols(lang: SourceLanguage, source: &str) -> BTreeSet<S
 }
 
 fn definition_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if node.kind() == "variable_declarator" && !is_module_level(node) {
+    if node.kind() == "variable_declarator" && !is_top_level_or_exported_binding(node) {
         return None;
     }
     let name = node
         .child_by_field_name("name")?
         .utf8_text(source.as_bytes())
         .ok()?;
-    let is_identifier = name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    (is_identifier && name != "constructor").then_some(name)
+    (is_ascii_ident(name) && name != "constructor").then_some(name)
 }
 
 /// Whether a `variable_declarator` sits in a declaration directly under the module or an
-/// `export`.
-fn is_module_level(declarator: Node<'_>) -> bool {
+/// `export`, which includes an `export` inside a namespace.
+fn is_top_level_or_exported_binding(declarator: Node<'_>) -> bool {
     declarator
         .parent()
         .filter(|declaration| {
@@ -146,56 +203,137 @@ fn is_module_level(declarator: Node<'_>) -> bool {
         .is_some_and(|scope| matches!(scope.kind(), "program" | "export_statement"))
 }
 
-/// Extensions that mark `name.ext` in inline code as a file name rather than `Type.member`.
-const FILE_EXTENSIONS: [&str; 36] = [
-    "rs", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs", "md", "markdown", "toml", "json",
-    "yaml", "yml", "txt", "sh", "py", "go", "css", "html", "svg", "png", "lock", "env", "sql",
-    "xml", "csv", "log", "ini", "cfg", "conf", "map", "wasm", "jpg", "gif",
-];
+/// The owner whose body holds `definition` directly: the definition, then at most a
+/// declaration and an `export`, then the body, then the owner.
+fn owner_name<'a>(definition: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let mut body = definition.parent()?;
+    if matches!(body.kind(), "lexical_declaration" | "variable_declaration") {
+        body = body.parent()?;
+    }
+    if body.kind() == "export_statement" {
+        body = body.parent()?;
+    }
+    if !matches!(
+        body.kind(),
+        "declaration_list" | "class_body" | "interface_body" | "object_type" | "statement_block"
+    ) {
+        return None;
+    }
+    let owner = body.parent()?;
+    let mut name = match owner.kind() {
+        "impl_item" => owner.child_by_field_name("type")?,
+        "trait_item"
+        | "mod_item"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "internal_module"
+        | "module" => owner.child_by_field_name("name")?,
+        _ => return None,
+    };
+    loop {
+        name = match name.kind() {
+            "generic_type" => name.child_by_field_name("type")?,
+            "scoped_type_identifier" => name.child_by_field_name("name")?,
+            "nested_identifier" => name.child_by_field_name("property")?,
+            "identifier" | "type_identifier" | "property_identifier" => {
+                let text = name.utf8_text(source.as_bytes()).ok()?;
+                return is_ascii_ident(text).then_some(text);
+            }
+            _ => return None,
+        };
+    }
+}
 
-/// Characters that mark inline code as an expression, placeholder, path, or command rather
-/// than a symbol reference.
-const NON_SYMBOL_CHARS: [char; 23] = [
-    '/', '\\', '<', '>', '{', '}', '[', ']', '*', '?', '$', '=', '|', ',', ';', '+', '!', '@', '%',
-    '^', '&', '~', '"',
-];
-
-/// The symbol names that the text of one inline code span refers to, in order and without
-/// repeats: `load_snapshot`, `load_snapshot()`, `Config::load_snapshot`, and
-/// `UserService.createUser` all qualify, as does each segment of a qualified path that passes
-/// [`is_symbol_candidate`].
+/// The symbols that the text of one inline code span refers to, in order and without repeats.
+/// The whole text must be one of these forms, optionally followed by `()`:
 ///
-/// Text with whitespace, a path separator, a leading `.` or `-`, or expression and placeholder
-/// characters names no symbol, and neither does a file name such as `my_module.rs`.
+/// - `load_snapshot`: the bare name.
+/// - `Owner::name`, `Owner.name`, or `Owner#name`: `name` as a member of `Owner`, and `Owner`
+///   itself. Only that owner's member counts, so `OtherClient.fetchData()` does not refer to
+///   the `fetchData` that `ActualClient` defines.
+/// - `crate::a::name`, `self::name`, or `super::name`: the bare `name`, which the path proves
+///   is local. Other paths of three or more segments, such as `tokio::task::spawn_blocking()`,
+///   name code elsewhere and refer to nothing.
+///
+/// Every segment must be an ASCII identifier, and each reference must pass
+/// [`is_symbol_candidate`]. Text with anything else, such as whitespace, a `-`, a leading digit,
+/// or a repeated `.`, refers to nothing. So does `name.ext` without `()` when `ext` has no `_`
+/// and only one letter case, which reads as a file name such as `report_snapshot.pdf`.
 #[must_use]
-pub fn extract_symbol_candidates(inline_code_text: &str) -> Vec<&str> {
+pub fn extract_symbol_candidates(inline_code_text: &str) -> Vec<SymbolRef> {
+    const EDGES: [char; 4] = ['.', ':', '#', '-'];
     let text = inline_code_text.trim();
     if text.is_empty()
         || text.contains(char::is_whitespace)
-        || text.contains(NON_SYMBOL_CHARS)
-        || text.contains('\'')
-        || text.starts_with(['.', '-'])
+        || text.starts_with(EDGES)
+        || text.ends_with(EDGES)
     {
         return Vec::new();
     }
     let (text, called) = text
         .strip_suffix("()")
         .map_or((text, false), |name| (name, true));
-    let is_file_name = text.rsplit_once('.').is_some_and(|(_, extension)| {
-        FILE_EXTENSIONS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(extension))
-    });
-    if is_file_name && !called {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    for segment in text.split("::").flat_map(|part| part.split(['.', '#'])) {
-        if is_symbol_candidate(segment) && !names.contains(&segment) {
-            names.push(segment);
+    let references = if text.contains("::") {
+        path_references(text)
+    } else if let Some((owner, name)) = text.split_once(['.', '#']) {
+        let is_file_name = !called && looks_like_file_extension(name);
+        if is_ascii_ident(owner) && is_ascii_ident(name) && !is_file_name {
+            member_references(owner, name)
+        } else {
+            Vec::new()
+        }
+    } else if is_symbol_candidate(text) {
+        vec![SymbolRef::Bare(text.to_owned())]
+    } else {
+        Vec::new()
+    };
+    let mut unique = Vec::new();
+    for reference in references {
+        if !unique.contains(&reference) {
+            unique.push(reference);
         }
     }
-    names
+    unique
+}
+
+fn path_references(text: &str) -> Vec<SymbolRef> {
+    let segments: Vec<&str> = text.split("::").collect();
+    if !segments.iter().all(|segment| is_ascii_ident(segment)) {
+        return Vec::new();
+    }
+    let is_local_root = |segment: &str| matches!(segment, "crate" | "self" | "super");
+    match segments.as_slice() {
+        [root, .., name] if is_local_root(root) && is_symbol_candidate(name) => {
+            vec![SymbolRef::Bare((*name).to_owned())]
+        }
+        [owner, name] if !is_local_root(owner) => member_references(owner, name),
+        _ => Vec::new(),
+    }
+}
+
+fn member_references(owner: &str, name: &str) -> Vec<SymbolRef> {
+    let member = is_symbol_candidate(name).then(|| SymbolRef::Member {
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    });
+    let owner = is_symbol_candidate(owner).then(|| SymbolRef::Bare(owner.to_owned()));
+    member.into_iter().chain(owner).collect()
+}
+
+/// Whether `suffix` after a `.` reads as a file extension such as `pdf`, `RS`, or `mp4`.
+fn looks_like_file_extension(suffix: &str) -> bool {
+    let bytes = suffix.as_bytes();
+    let is_mixed_case =
+        bytes.iter().any(u8::is_ascii_lowercase) && bytes.iter().any(u8::is_ascii_uppercase);
+    !bytes.contains(&b'_') && !is_mixed_case
+}
+
+/// Whether `text` is a non-empty run of ASCII letters, digits, and `_` that does not start with
+/// a digit.
+fn is_ascii_ident(text: &str) -> bool {
+    text.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Whether `name` is specific enough to be a code symbol koke checks: an ASCII identifier that
@@ -229,7 +367,37 @@ mod tests {
     use super::*;
 
     fn defined(lang: SourceLanguage, source: &str) -> Vec<String> {
-        extract_defined_symbols(lang, source).into_iter().collect()
+        extract_defined_symbols(lang, source)
+            .names
+            .into_iter()
+            .collect()
+    }
+
+    fn members(lang: SourceLanguage, source: &str) -> Vec<(String, String)> {
+        let symbols = extract_defined_symbols(lang, source);
+        symbols
+            .members
+            .into_iter()
+            .flat_map(|(owner, names)| names.into_iter().map(move |name| (owner.clone(), name)))
+            .collect()
+    }
+
+    fn bare(name: &str) -> SymbolRef {
+        SymbolRef::Bare(name.to_owned())
+    }
+
+    fn member(owner: &str, name: &str) -> SymbolRef {
+        SymbolRef::Member {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries
+            .iter()
+            .map(|(owner, name)| ((*owner).to_owned(), (*name).to_owned()))
+            .collect()
     }
 
     #[test]
@@ -369,7 +537,9 @@ mod tests {
     #[test]
     fn unparsable_code_keeps_the_definitions_that_parse() {
         let source = "fn kept_function() {}\nfn broken( {\n";
-        assert!(extract_defined_symbols(SourceLanguage::Rust, source).contains("kept_function"));
+        assert!(
+            extract_defined_symbols(SourceLanguage::Rust, source).contains(&bare("kept_function"))
+        );
         assert_eq!(
             defined(SourceLanguage::TypeScript, ""),
             Vec::<String>::new()
@@ -377,25 +547,110 @@ mod tests {
     }
 
     #[test]
-    fn candidates_come_from_plain_called_and_qualified_names() {
-        let cases: [(&str, &[&str]); 14] = [
-            ("load_snapshot", &["load_snapshot"]),
-            ("  load_snapshot()  ", &["load_snapshot"]),
-            ("koke_core::load_snapshot", &["koke_core", "load_snapshot"]),
-            ("OldStruct::new", &["OldStruct"]),
-            ("Config::load_old()", &["load_old"]),
-            ("UserService.createUser", &["UserService", "createUser"]),
-            ("Client#fetchData", &["fetchData"]),
-            ("parseConfig", &["parseConfig"]),
-            ("HTTPServer", &["HTTPServer"]),
-            ("TextEdit", &["TextEdit"]),
-            ("helper_fn.json()", &["helper_fn"]),
-            ("old_name::old_name", &["old_name"]),
+    fn rust_members_belong_to_their_impl_trait_or_mod() {
+        let source = r"
+            pub trait RuleCheck { fn check_doc(&self); fn with_default(&self) {} }
+            mod old_module { pub fn inner_helper() {} }
+            impl OldStruct { pub fn build_report(&self) { fn nested_helper() {} } }
+            impl<T> RuleCheck for path::GenericBox<T> { const LIMIT_VALUE: u8 = 1; type OutputKind = u8; }
+            impl RuleCheck for &RefOnly { fn ref_method(&self) {} }
+            fn free_fn() {}
+        ";
+        assert_eq!(
+            members(SourceLanguage::Rust, source),
+            pairs(&[
+                ("GenericBox", "LIMIT_VALUE"),
+                ("GenericBox", "OutputKind"),
+                ("OldStruct", "build_report"),
+                ("RuleCheck", "check_doc"),
+                ("RuleCheck", "with_default"),
+                ("old_module", "inner_helper"),
+            ])
+        );
+        let symbols = extract_defined_symbols(SourceLanguage::Rust, source);
+        assert!(symbols.contains(&member("OldStruct", "build_report")));
+        assert!(symbols.contains(&bare("nested_helper")));
+        assert!(!symbols.contains(&member("OtherStruct", "build_report")));
+        assert!(!symbols.contains(&member("OldStruct", "nested_helper")));
+    }
+
+    #[test]
+    fn typescript_members_belong_to_their_class_interface_or_namespace() {
+        let source = r"
+            export class UserService { constructor() {} fetchData() { function inner() {} } }
+            abstract class BaseRepo { abstract findAll(): void; save() {} }
+            export interface UserProps { getName(): string; }
+            namespace Legacy.Inner { export const nsValue = 1; export function nsHelper() {} }
+            function topLevel() {}
+        ";
+        assert_eq!(
+            members(SourceLanguage::TypeScript, source),
+            pairs(&[
+                ("BaseRepo", "findAll"),
+                ("BaseRepo", "save"),
+                ("Inner", "nsHelper"),
+                ("Inner", "nsValue"),
+                ("UserProps", "getName"),
+                ("UserService", "fetchData"),
+            ])
+        );
+        let js = "export class HttpClient { fetchData() {} static create() {} }\n";
+        assert_eq!(
+            members(SourceLanguage::JavaScript, js),
+            pairs(&[("HttpClient", "create"), ("HttpClient", "fetchData")])
+        );
+    }
+
+    #[test]
+    fn source_pathspecs_match_every_extension_in_any_case() {
+        let pathspecs: Vec<String> = source_pathspecs().collect();
+        assert_eq!(pathspecs.len(), SOURCE_EXTENSIONS.len());
+        for pathspec in &pathspecs {
+            let extension = pathspec.strip_prefix(":(icase)*.").unwrap();
+            let path = RepoPath::parse(&format!("a.{}", extension.to_ascii_uppercase())).unwrap();
+            assert!(SourceLanguage::from_path(&path).is_some(), "{pathspec}");
+        }
+    }
+
+    #[test]
+    fn candidates_follow_plain_member_and_path_forms() {
+        let cases: Vec<(&str, Vec<SymbolRef>)> = vec![
+            ("load_snapshot", vec![bare("load_snapshot")]),
+            ("  load_snapshot()  ", vec![bare("load_snapshot")]),
+            ("parseConfig", vec![bare("parseConfig")]),
+            ("HTTPServer", vec![bare("HTTPServer")]),
+            ("Foo_Bar", vec![bare("Foo_Bar")]),
+            ("OldStruct::new()", vec![bare("OldStruct")]),
+            ("Config::load_old()", vec![member("Config", "load_old")]),
+            (
+                "OldStruct::build_report",
+                vec![member("OldStruct", "build_report"), bare("OldStruct")],
+            ),
+            (
+                "koke_core::load_snapshot",
+                vec![member("koke_core", "load_snapshot"), bare("koke_core")],
+            ),
+            (
+                "old_name::old_name",
+                vec![member("old_name", "old_name"), bare("old_name")],
+            ),
+            ("crate::load_snapshot", vec![bare("load_snapshot")]),
+            ("self::load_snapshot()", vec![bare("load_snapshot")]),
             (
                 "crate::symbols::extract_symbol_candidates",
-                &["extract_symbol_candidates"],
+                vec![bare("extract_symbol_candidates")],
             ),
-            ("Foo_Bar", &["Foo_Bar"]),
+            (
+                "UserService.createUser",
+                vec![member("UserService", "createUser"), bare("UserService")],
+            ),
+            ("Client#fetchData", vec![member("Client", "fetchData")]),
+            (
+                "OtherClient.fetchData()",
+                vec![member("OtherClient", "fetchData"), bare("OtherClient")],
+            ),
+            ("helper_fn.json()", vec![bare("helper_fn")]),
+            ("report_snapshot.pdf()", vec![bare("report_snapshot")]),
         ];
         for (text, expected) in cases {
             assert_eq!(extract_symbol_candidates(text), expected, "{text}");
@@ -403,9 +658,26 @@ mod tests {
     }
 
     #[test]
-    fn candidates_skip_file_names_words_constants_and_placeholders() {
+    fn candidates_skip_external_paths_file_names_and_malformed_text() {
         for text in [
+            "tokio::task::spawn_blocking()",
+            "std::fs::read_to_string",
+            "a::b::load_snapshot",
+            "crate::OldStruct::new",
+            "example-key.load_snapshot()",
+            "1.2.load_snapshot",
+            "load_snapshot..",
+            "load_snapshot.",
+            "load_snapshot::",
+            "::load_snapshot",
+            "load_snapshot::::old_name",
+            "a.b.load_snapshot",
+            "load_snapshot.old_name#more_text",
+            "OldStruct::load_snapshot.old_name",
+            "load_snapshot:old_name",
+            "report_snapshot.pdf",
             "my_module.rs",
+            "my_module.RS",
             "user_service.TS",
             "package.json",
             "load_config.toml",
@@ -437,11 +709,7 @@ mod tests {
             "",
             "   ",
         ] {
-            assert_eq!(
-                extract_symbol_candidates(text),
-                Vec::<&str>::new(),
-                "{text}"
-            );
+            assert_eq!(extract_symbol_candidates(text), [], "{text}");
         }
     }
 }

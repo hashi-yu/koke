@@ -1151,11 +1151,138 @@ fn stale_symbol_reports_typescript_and_javascript_definitions() {
             ("UserProps", "src/user.ts"),
             ("createUser", "src/user.ts"),
             ("parseConfig", "src/user.ts"),
-            ("fetchData", "web/client.js"),
+            ("HttpClient.fetchData", "web/client.js"),
+            ("ApiService.postData", "web/client.js"),
             ("ApiService", "web/client.js"),
-            ("postData", "web/client.js"),
         ]
     );
+}
+
+#[test]
+fn stale_symbol_skips_external_paths_and_other_owners() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn spawn_blocking() {}
+pub fn kept() {}
+",
+    );
+    repo.write(
+        "web/client.ts",
+        "export class ActualClient {\n  fetchData() {}\n  keep() {}\n}\n\
+         export class OtherClient {\n  other() {}\n}\n",
+    );
+    repo.write(
+        "README.md",
+        "Call `tokio::task::spawn_blocking()`.\n\n\
+         Call `OtherClient.fetchData()` or `ActualClient.fetchData()`.\n\n\
+         Call `spawn_blocking()`.\n",
+    );
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn kept() {}\n");
+    repo.write(
+        "web/client.ts",
+        "export class ActualClient {\n  keep() {}\n}\n\
+         export class OtherClient {\n  other() {}\n}\n",
+    );
+    repo.commit("drop spawn_blocking and fetchData");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        symbols(&report),
+        [
+            ("ActualClient.fetchData", "web/client.ts"),
+            ("spawn_blocking", "src/lib.rs"),
+        ]
+    );
+    let starts: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["span"]["start"]["line"].clone(),
+                d["span"]["start"]["column"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(starts, [(json!(3), json!(35)), (json!(5), json!(6))]);
+}
+
+#[test]
+fn stale_symbol_skips_malformed_inline_code() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn load_snapshot() {}\npub fn report_snapshot() {}\npub fn kept() {}\n",
+    );
+    repo.write(
+        "README.md",
+        "`example-key.load_snapshot()`, `1.2.load_snapshot`, `report_snapshot.pdf`, `load_snapshot..`\n\n\
+         Call `load_snapshot()`.\n",
+    );
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn kept() {}\n");
+    repo.commit("drop loaders");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(symbols(&report), [("load_snapshot", "src/lib.rs")]);
+    assert_eq!(report["diagnostics"][0]["span"]["start"]["line"], 3);
+}
+
+#[test]
+fn stale_symbol_reads_source_files_with_upper_case_extensions() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.RS",
+        "pub fn upper_case_fn() {}\npub fn kept() {}\n",
+    );
+    repo.write("README.md", "Call `upper_case_fn()`.\n");
+    repo.commit("initial");
+    repo.write("src/lib.RS", "pub fn kept() {}\n");
+    let removed = repo.commit("drop upper_case_fn");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "symbol_removed", "symbol": "upper_case_fn", "source_file": "src/lib.RS", "commit": removed})
+        ]
+    );
+}
+
+#[test]
+fn stale_symbol_counts_tracked_files_outside_the_root_or_gitignored() {
+    let repo = Fixture::repo();
+    repo.write(
+        "sub/src/lib.rs",
+        "pub fn moved_entry() {}\npub fn ignored_entry() {}\npub fn old_entry() {}\n",
+    );
+    repo.write(
+        "sub/README.md",
+        "Call `moved_entry()`, then `ignored_entry()`.\n\nCall `old_entry()`.\n",
+    );
+    repo.write(
+        "sub/generated/use.rs",
+        "pub fn call() { ignored_entry(); }\n",
+    );
+    repo.commit("initial");
+    repo.write("sub/.gitignore", "generated/\n");
+    repo.write("sub/src/lib.rs", "pub fn new_entry() {}\n");
+    repo.write("shared/live.rs", "pub fn moved_entry() {}\n");
+    repo.commit("move, generate, and drop entries");
+    assert_eq!(
+        repo.git(&["ls-files", "sub/generated"]),
+        "sub/generated/use.rs"
+    );
+
+    let (code, report) = json_report(&repo.root().join("sub"));
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(symbols(&report), [("old_entry", "src/lib.rs")]);
+    assert_eq!(report["diagnostics"][0]["span"]["start"]["line"], 3);
 }
 
 #[test]

@@ -35,8 +35,9 @@ pub struct RepositorySnapshot {
     /// Keys removed from env templates such as `.env.example`, and the document lines that
     /// still name them. Empty when `stale-env` is off.
     pub git_env_keys: EnvKeyHistory,
-    /// Symbols whose definition was removed from a Rust, TypeScript, or JavaScript file, and
-    /// the document lines that still name them. Empty when `stale-symbol` is off.
+    /// Symbols that inline code refers to and whose definition was removed from a Rust,
+    /// TypeScript, or JavaScript file, with the document lines that name them and predate the
+    /// removal. Empty when `stale-symbol` is off.
     pub git_symbols: SymbolHistory,
 }
 
@@ -156,7 +157,7 @@ fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
     RepoPath::parse(&segments.join("/"))
 }
 
-fn is_markdown(path: &RepoPath) -> bool {
+pub(crate) fn is_markdown(path: &RepoPath) -> bool {
     Path::new(path.file_name())
         .extension()
         .and_then(|extension| extension.to_str())
