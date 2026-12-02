@@ -12,6 +12,7 @@ pub mod git;
 pub mod manifest;
 pub mod markdown;
 pub mod rules;
+pub mod sarif;
 pub mod snapshot;
 pub mod types;
 
