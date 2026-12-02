@@ -589,39 +589,54 @@ fn registered_file_watchers_recheck_open_documents() {
         registrations[0]["method"],
         "workspace/didChangeWatchedFiles"
     );
-    let watchers = registrations[0]["registerOptions"]["watchers"]
-        .as_array()
-        .unwrap();
-    let create_change_delete = 7;
-    let create_delete = 5;
-    for expected in [
-        json!({"globPattern": "**/koke.toml", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.[mM][dD]", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.[mM][aA][rR][kK][dD][oO][wW][nN]", "kind": create_change_delete}),
-        json!({"globPattern": "**/package.json", "kind": create_change_delete}),
-        json!({"globPattern": "**/Makefile", "kind": create_change_delete}),
-        json!({"globPattern": "**/.env.example", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.[rR][sS]", "kind": create_change_delete}),
-        json!({"globPattern": "**/*", "kind": create_delete}),
-    ] {
-        assert!(
-            watchers.contains(&expected),
-            "{expected} not in {watchers:?}"
-        );
-    }
+    assert_eq!(
+        registrations[0]["registerOptions"]["watchers"],
+        json!([{"globPattern": "**/*", "kind": 7}])
+    );
 
     let uri = repo.uncanonicalized_uri("README.md");
     lsp.open(&uri, 1, README);
     assert_eq!(lsp.diagnostics(&uri).0.as_array().unwrap().len(), 3);
+    let changed = |lsp: &mut Lsp, relative: &str| {
+        lsp.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": [{"uri": repo.uncanonicalized_uri(relative), "type": 2}]}),
+        );
+    };
 
+    // A reload here would publish version 1 without `setup-missing`; the edit's own check runs
+    // against the snapshot loaded before `setup.md` existed.
     repo.write("setup.md", "# Setup\n");
-    lsp.notify(
-        "workspace/didChangeWatchedFiles",
-        json!({"changes": [{"uri": repo.uncanonicalized_uri("setup.md"), "type": 1}]}),
-    );
+    changed(&mut lsp, "assets/logo.png");
+    changed(&mut lsp, ".git/index");
+    lsp.change(&uri, 2, README);
     assert_eq!(
         lsp.diagnostics(&uri),
-        (json!([guide_renamed(), old_rs_renamed()]), json!(1))
+        (
+            json!([guide_renamed(), old_rs_renamed(), setup_missing()]),
+            json!(2)
+        )
+    );
+
+    changed(&mut lsp, "koke.toml");
+    assert_eq!(
+        lsp.diagnostics(&uri),
+        (json!([guide_renamed(), old_rs_renamed()]), json!(2))
+    );
+    fs::remove_file(repo.root().join("setup.md")).unwrap();
+    changed(&mut lsp, "TARGET.MD");
+    assert_eq!(
+        lsp.diagnostics(&uri),
+        (
+            json!([guide_renamed(), old_rs_renamed(), setup_missing()]),
+            json!(2)
+        )
+    );
+    repo.write("setup.md", "# Setup\n");
+    changed(&mut lsp, "src/ACTIVE.RS");
+    assert_eq!(
+        lsp.diagnostics(&uri),
+        (json!([guide_renamed(), old_rs_renamed()]), json!(2))
     );
 }
 

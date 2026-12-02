@@ -6,7 +6,7 @@ use koke_core::git::ENV_TEMPLATE_NAMES;
 use koke_core::manifest::{CARGO_TOML, JUSTFILE_NAMES, MAKEFILE_NAMES, PACKAGE_JSON};
 use koke_core::rules::analyze_unsaved_document;
 use koke_core::snapshot::{RepositorySnapshot, is_markdown, load_snapshot};
-use koke_core::symbols::source_extensions;
+use koke_core::symbols::SourceLanguage;
 use koke_core::types::{Diagnostic, HistoryState, RepoPath};
 use tokio::sync::Mutex;
 use tower_lsp::jsonrpc::Result;
@@ -15,8 +15,8 @@ use tower_lsp::lsp_types::{
     CodeActionProviderCapability, CodeActionResponse, DidChangeTextDocumentParams,
     DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    FileSystemWatcher, GlobPattern, InitializeParams, InitializeResult, InitializedParams,
-    MessageType, Registration, SaveOptions, ServerCapabilities, ServerInfo,
+    FileChangeType, FileEvent, FileSystemWatcher, GlobPattern, InitializeParams, InitializeResult,
+    InitializedParams, MessageType, Registration, SaveOptions, ServerCapabilities, ServerInfo,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
     TextDocumentSyncSaveOptions, Url, WatchKind,
 };
@@ -159,51 +159,47 @@ impl Backend {
     }
 }
 
-/// Asks for every change to a file whose contents koke reads, and for any other file only when it
-/// appears or disappears, since links and paths can name any file.
+/// Watches every file in one glob, since clients disagree on glob syntax beyond `**/*`, and leaves
+/// choosing the events that matter to [`should_reload_for_event`].
 fn file_watch_registration() -> Registration {
-    let names = [CONFIG_FILE, PACKAGE_JSON, CARGO_TOML, ".gitignore"]
-        .into_iter()
-        .chain(MAKEFILE_NAMES)
-        .chain(JUSTFILE_NAMES)
-        .chain(ENV_TEMPLATE_NAMES)
-        .map(|name| format!("**/{name}"));
-    let extensions = ["md", "markdown"]
-        .into_iter()
-        .chain(source_extensions())
-        .map(|extension| format!("**/*.{}", ascii_case_insensitive_glob(extension)));
-    let watch = |pattern: String, kind: WatchKind| FileSystemWatcher {
-        glob_pattern: GlobPattern::String(pattern),
-        kind: Some(kind),
+    let watcher = FileSystemWatcher {
+        glob_pattern: GlobPattern::String("**/*".to_owned()),
+        kind: Some(WatchKind::all()),
     };
-    let watchers = names
-        .chain(extensions)
-        .map(|pattern| watch(pattern, WatchKind::all()))
-        .chain([watch(
-            "**/*".to_owned(),
-            WatchKind::Create | WatchKind::Delete,
-        )])
-        .collect();
     Registration {
         id: "koke-watch".to_owned(),
         method: "workspace/didChangeWatchedFiles".to_owned(),
         register_options: Some(serde_json::json!(
-            DidChangeWatchedFilesRegistrationOptions { watchers }
+            DidChangeWatchedFilesRegistrationOptions {
+                watchers: vec![watcher]
+            }
         )),
     }
 }
 
-/// Spells `text` as an LSP glob that matches it in any ASCII case, such as `[mM][dD]` for `md`.
-fn ascii_case_insensitive_glob(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_alphabetic() {
-                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+/// Returns whether `event` can change a diagnostic: any file inside `root` but outside `.git` that
+/// appears or disappears, since links and paths can name any file, or a change to a file whose
+/// contents koke reads.
+fn should_reload_for_event(root: &Path, event: &FileEvent) -> bool {
+    if is_inside_git_dir(&event.uri) {
+        return false;
+    }
+    let Some(path) = uri_to_repo_path_any(root, &event.uri) else {
+        return false;
+    };
+    if event.typ != FileChangeType::CHANGED {
+        return true;
+    }
+    let name = path.file_name();
+    path.as_str() == CONFIG_FILE
+        || is_markdown(&path)
+        || SourceLanguage::from_path(&path).is_some()
+        || [".gitignore", PACKAGE_JSON, CARGO_TOML]
+            .into_iter()
+            .chain(MAKEFILE_NAMES)
+            .chain(JUSTFILE_NAMES)
+            .chain(ENV_TEMPLATE_NAMES)
+            .any(|known| known == name)
 }
 
 fn is_inside_git_dir(uri: &Url) -> bool {
@@ -228,6 +224,10 @@ fn workspace_root(params: &InitializeParams) -> Option<PathBuf> {
 /// even when `uri` spells a symlink such as macOS `/var` or names an unsaved file.
 #[must_use]
 pub fn uri_to_repo_path(root: &Path, uri: &Url) -> Option<RepoPath> {
+    uri_to_repo_path_any(root, uri).filter(is_markdown)
+}
+
+fn uri_to_repo_path_any(root: &Path, uri: &Url) -> Option<RepoPath> {
     let path = canonicalize_existing_prefix(&uri.to_file_path().ok()?);
     let segments = path
         .strip_prefix(root)
@@ -238,7 +238,7 @@ pub fn uri_to_repo_path(root: &Path, uri: &Url) -> Option<RepoPath> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    RepoPath::parse(&segments.join("/")).filter(is_markdown)
+    RepoPath::parse(&segments.join("/"))
 }
 
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
@@ -388,15 +388,15 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        if params
-            .changes
-            .iter()
-            .all(|change| is_inside_git_dir(&change.uri))
-        {
-            return;
+        let mut workspace = self.workspace.lock().await;
+        if workspace.root.as_deref().is_some_and(|root| {
+            params
+                .changes
+                .iter()
+                .any(|event| should_reload_for_event(root, event))
+        }) {
+            self.reload_and_publish_all(&mut workspace).await;
         }
-        self.reload_and_publish_all(&mut *self.workspace.lock().await)
-            .await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -456,52 +456,60 @@ mod tests {
         assert!(!allows_quick_fix(Some(&[])));
     }
 
-    /// Returns the watch kinds of every registered watcher whose glob matches `path`, matched
-    /// against the full path the way Neovim 0.11 matches a string glob.
-    fn watch_kinds(path: &str) -> Vec<WatchKind> {
-        let options = file_watch_registration().register_options.unwrap();
-        let options: DidChangeWatchedFilesRegistrationOptions =
-            serde_json::from_value(options).unwrap();
-        options
-            .watchers
-            .into_iter()
-            .filter(|watcher| {
-                let GlobPattern::String(pattern) = &watcher.glob_pattern else {
-                    panic!("relative glob pattern {:?}", watcher.glob_pattern);
-                };
-                globset::GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
-                    .unwrap()
-                    .compile_matcher()
-                    .is_match(path)
-            })
-            .map(|watcher| watcher.kind.unwrap())
-            .collect()
+    #[test]
+    fn file_watchers_cover_every_file_with_one_glob() {
+        assert_eq!(
+            file_watch_registration().register_options,
+            Some(serde_json::json!({"watchers": [{"globPattern": "**/*", "kind": 7}]}))
+        );
     }
 
     #[test]
-    fn file_watchers_report_changes_to_every_file_koke_reads() {
+    fn watched_events_reload_only_for_files_koke_reads_or_files_that_come_and_go() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let event = |relative: &str, typ: FileChangeType| FileEvent {
+            uri: Url::from_file_path(root.join(relative)).unwrap(),
+            typ,
+        };
+        let reloads = |relative: &str, typ: FileChangeType| {
+            should_reload_for_event(&root, &event(relative, typ))
+        };
+
         for path in [
-            "/repo/koke.toml",
-            "/repo/README.md",
-            "/repo/TARGET.MD",
-            "/repo/docs/Guide.Markdown",
-            "/repo/src/ACTIVE.RS",
-            "/repo/web/App.TsX",
-            "/repo/package.json",
-            "/repo/tools/Makefile",
-            "/repo/.env.example",
+            "koke.toml",
+            "README.md",
+            "TARGET.MD",
+            "docs/Guide.Markdown",
+            "src/ACTIVE.RS",
+            "web/App.TsX",
+            "package.json",
+            "tools/Makefile",
+            ".env.example",
+            ".gitignore",
         ] {
             assert!(
-                watch_kinds(path).contains(&WatchKind::all()),
-                "changes to {path} are not watched"
+                reloads(path, FileChangeType::CHANGED),
+                "change to {path} ignored"
             );
         }
-        assert_eq!(
-            watch_kinds("/repo/assets/logo.png"),
-            [WatchKind::Create | WatchKind::Delete]
-        );
+        assert!(reloads("assets/logo.png", FileChangeType::CREATED));
+        assert!(reloads("assets/logo.png", FileChangeType::DELETED));
+
+        assert!(!reloads("assets/logo.png", FileChangeType::CHANGED));
+        assert!(!reloads("sub/koke.toml", FileChangeType::CHANGED));
+        for typ in [
+            FileChangeType::CREATED,
+            FileChangeType::CHANGED,
+            FileChangeType::DELETED,
+        ] {
+            assert!(!reloads(".git/index", typ));
+            assert!(!reloads(".git/refs/heads/new.md", typ));
+            assert!(!should_reload_for_event(
+                &root.join("docs"),
+                &event("README.md", typ)
+            ));
+        }
     }
 
     #[test]
