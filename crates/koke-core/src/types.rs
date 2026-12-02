@@ -130,15 +130,17 @@ pub enum RuleId {
     StalePath,
     StaleCommand,
     StaleEnv,
+    StaleSymbol,
 }
 
 impl RuleId {
     /// Every rule, in declaration order.
-    pub const ALL: [RuleId; 4] = [
+    pub const ALL: [RuleId; 5] = [
         RuleId::BrokenLink,
         RuleId::StalePath,
         RuleId::StaleCommand,
         RuleId::StaleEnv,
+        RuleId::StaleSymbol,
     ];
 
     /// Returns the kebab-case identifier used in output, config, and suppression comments.
@@ -149,6 +151,7 @@ impl RuleId {
             RuleId::StalePath => "stale-path",
             RuleId::StaleCommand => "stale-command",
             RuleId::StaleEnv => "stale-env",
+            RuleId::StaleSymbol => "stale-symbol",
         }
     }
 
@@ -202,6 +205,11 @@ pub enum Evidence {
     EnvKeyRemoved {
         key: String,
         env_file: RepoPath,
+        commit: String,
+    },
+    SymbolRemoved {
+        symbol: String,
+        source_file: RepoPath,
         commit: String,
     },
 }

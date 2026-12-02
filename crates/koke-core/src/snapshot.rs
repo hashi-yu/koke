@@ -10,10 +10,12 @@ use ignore::WalkBuilder;
 use crate::LoadError;
 use crate::config::Config;
 use crate::git::{
-    EnvKeyHistory, GitPathHistory, env_template_files, load_env_history, load_git_history,
+    EnvKeyHistory, GitPathHistory, SymbolHistory, env_template_files, load_env_history,
+    load_git_history, load_symbol_history,
 };
 use crate::manifest::ManifestIndex;
 use crate::markdown::{ParsedDocument, parse_markdown};
+use crate::rules::is_test_fixture;
 use crate::types::{HistoryState, RepoPath, RuleId};
 
 /// Live files, parsed Markdown, manifests, and Git history, loaded once before analysis.
@@ -33,10 +35,13 @@ pub struct RepositorySnapshot {
     /// Keys removed from env templates such as `.env.example`, and the document lines that
     /// still name them. Empty when `stale-env` is off.
     pub git_env_keys: EnvKeyHistory,
+    /// Symbols whose definition was removed from a Rust, TypeScript, or JavaScript file, and
+    /// the document lines that still name them. Empty when `stale-symbol` is off.
+    pub git_symbols: SymbolHistory,
 }
 
 /// Walks `root` (honoring `.gitignore`, skipping `.git`), parses Markdown and manifests, and reads
-/// Git history of paths and env templates.
+/// Git history of paths, env templates, and code symbols.
 ///
 /// # Errors
 ///
@@ -110,6 +115,20 @@ pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot,
     } else {
         EnvKeyHistory::default()
     };
+    let git_symbols = if config.is_enabled(RuleId::StaleSymbol) {
+        load_symbol_history(
+            root,
+            history_state,
+            live_files.iter().filter(|path| !is_markdown(path)),
+            documents.values().filter(|doc| {
+                !config.is_document_excluded(&doc.path)
+                    && !config.is_stale_symbol_excluded(&doc.path)
+                    && !is_test_fixture(&doc.path)
+            }),
+        )?
+    } else {
+        SymbolHistory::default()
+    };
     Ok(RepositorySnapshot {
         live_files,
         live_dirs,
@@ -119,6 +138,7 @@ pub fn load_snapshot(root: &Path, config: &Config) -> Result<RepositorySnapshot,
         history_state,
         git_paths,
         git_env_keys,
+        git_symbols,
     })
 }
 

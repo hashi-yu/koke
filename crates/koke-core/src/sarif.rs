@@ -174,6 +174,9 @@ fn rule_descriptor(rule: RuleId) -> SarifReportingDescriptor {
         RuleId::StaleEnv => {
             "Environment variable that Git history shows was removed from an env template."
         }
+        RuleId::StaleSymbol => {
+            "Code symbol in inline code whose definition Git history shows was removed."
+        }
     };
     SarifReportingDescriptor {
         id: rule.as_str(),
@@ -311,7 +314,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["broken-link", "stale-path", "stale-command", "stale-env"]
+            [
+                "broken-link",
+                "stale-path",
+                "stale-command",
+                "stale-env",
+                "stale-symbol"
+            ]
         );
         for rule in rules {
             assert_eq!(rule["defaultConfiguration"], json!({"level": "error"}));
@@ -326,6 +335,7 @@ mod tests {
             diagnostic("docs/guide.md", RuleId::StalePath, (1, 1), (1, 12)),
             diagnostic("README.md", RuleId::StaleCommand, (6, 1), (7, 3)),
             diagnostic("README.md", RuleId::StaleEnv, (9, 8), (9, 21)),
+            diagnostic("docs/api.md", RuleId::StaleSymbol, (2, 3), (2, 18)),
         ];
         let log = sarif(&report(Vec::new(), diagnostics));
         let run = &log["runs"][0];
@@ -336,6 +346,7 @@ mod tests {
             ("stale-path", "docs/guide.md", [1, 1, 1, 12]),
             ("stale-command", "README.md", [6, 1, 7, 3]),
             ("stale-env", "README.md", [9, 8, 9, 21]),
+            ("stale-symbol", "docs/api.md", [2, 3, 2, 18]),
         ];
         let results = run["results"].as_array().unwrap();
         assert_eq!(results.len(), expected.len());

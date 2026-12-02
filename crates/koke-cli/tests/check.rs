@@ -1440,7 +1440,13 @@ fn sarif_reports_a_clean_repository() {
         .collect();
     assert_eq!(
         rule_ids,
-        ["broken-link", "stale-path", "stale-command", "stale-env"]
+        [
+            "broken-link",
+            "stale-path",
+            "stale-command",
+            "stale-env",
+            "stale-symbol"
+        ]
     );
 }
 
@@ -1449,14 +1455,15 @@ fn sarif_reports_every_rule_with_code_point_columns_and_encoded_uris() {
     let repo = Fixture::repo();
     repo.write("package.json", r#"{"scripts": {"build": "tsc"}}"#);
     repo.write(".env.example", "API_URL=\nOLD_API_KEY=\n");
-    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write("src/old.rs", "fn main() {}\nfn load_snapshot() {}\n");
     repo.write(
         "my docs/read me.md",
         "# ガイド\n\n日本語の[リンク](missing.md)です。\n\n古いパス `src/old.rs` を参照。\n\n\
-         ```sh\nnpm run deploy\n```\n\n環境変数 `OLD_API_KEY` を設定。\n",
+         ```sh\nnpm run deploy\n```\n\n環境変数 `OLD_API_KEY` を設定。\n\n関数 `load_snapshot()` を呼ぶ。\n",
     );
     repo.commit("initial");
     repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+    repo.write("src/new.rs", "fn main() {}\n");
     repo.write(".env.example", "API_URL=\n");
     repo.commit("rename source and drop key");
 
@@ -1470,6 +1477,7 @@ fn sarif_reports_every_rule_with_code_point_columns_and_encoded_uris() {
             summary("stale-path", uri, [5, 6, 5, 18]),
             summary("stale-command", uri, [8, 1, 8, 15]),
             summary("stale-env", uri, [11, 6, 11, 19]),
+            summary("stale-symbol", uri, [13, 4, 13, 21]),
         ]
     );
 }
