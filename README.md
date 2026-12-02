@@ -73,10 +73,11 @@ Patterns follow `.gitignore` conventions and ignore case. A pattern without a `/
 `koke lsp` runs a Language Server over stdin and stdout. koke ships no editor extension: configure an editor that can start any language server command to run `koke lsp` for Markdown files.
 
 - Opening or editing a Markdown file checks the unsaved text and publishes diagnostics for it.
-- Saving a Markdown file rereads `koke.toml`, the repository's files, and Git history, then re-checks every open Markdown file. Other repository changes, such as a renamed heading in another file, show up after the next save.
+- Saving a Markdown file rereads `koke.toml`, the repository's files, and Git history, then re-checks every open Markdown file.
+- When the editor supports dynamic file watching, as Neovim 0.11 and VS Code do, a change to `koke.toml`, Markdown, manifests, env templates, or source files, or a created or deleted file, does the same without a save. A Git commit alone changes only `.git/`, so it shows up after the next save or file change. Without file watching, other repository changes, such as a renamed heading in another file, show up after the next save.
 - Each diagnostic with a safe fix, such as a link or path whose target was renamed, offers a preferred Quick Fix that replaces it with the new path.
 
-The server checks files inside the editor's first workspace folder, which should be the repository root, and applies its `koke.toml`. It ignores other files. Diagnostic ranges count UTF-16 code units, as the protocol requires.
+The server treats the editor's first local workspace folder, or its `rootUri` when it sends no folder, as the repository root and applies its `koke.toml`. It ignores files outside that folder. Diagnostic ranges count UTF-16 code units, as the protocol requires.
 
 Neovim 0.11 or later, in `init.lua`:
 
