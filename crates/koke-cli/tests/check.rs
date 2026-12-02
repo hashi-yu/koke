@@ -1353,3 +1353,188 @@ fn fix_report_matches_an_immediate_check() {
     );
     assert_eq!((check_code, &check_report["diagnostics"]), (0, &json!([])));
 }
+
+fn sarif_report(root: &Path, args: &[&str]) -> (i32, Value) {
+    let output = koke(root, &[args, &["--format", "sarif"]].concat());
+    assert_eq!(stderr(&output), "");
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let keys: Vec<&String> = log.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["$schema", "runs", "version"]);
+    assert_eq!(
+        log["$schema"],
+        "https://json.schemastore.org/sarif-2.1.0.json"
+    );
+    assert_eq!(log["version"], "2.1.0");
+    assert_eq!(log["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(log["runs"][0]["columnKind"], "unicodeCodePoints");
+    assert_eq!(
+        log["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+    (output.status.code().unwrap(), log)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SarifResultSummary {
+    rule_id: String,
+    uri: String,
+    region: [u64; 4],
+}
+
+fn checked_sarif_results(log: &Value) -> Vec<SarifResultSummary> {
+    let run = &log["runs"][0];
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    run["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            let index = usize::try_from(result["ruleIndex"].as_u64().unwrap()).unwrap();
+            assert_eq!(rules[index]["id"], result["ruleId"], "{result}");
+            assert_eq!(result["level"], "error", "{result}");
+            assert_ne!(result["message"]["text"], "");
+            let location = &result["locations"][0]["physicalLocation"];
+            let region = &location["region"];
+            SarifResultSummary {
+                rule_id: result["ruleId"].as_str().unwrap().to_owned(),
+                uri: location["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                region: ["startLine", "startColumn", "endLine", "endColumn"]
+                    .map(|key| region[key].as_u64().unwrap()),
+            }
+        })
+        .collect()
+}
+
+fn summary(rule_id: &str, uri: &str, region: [u64; 4]) -> SarifResultSummary {
+    SarifResultSummary {
+        rule_id: rule_id.to_owned(),
+        uri: uri.to_owned(),
+        region,
+    }
+}
+
+#[test]
+fn sarif_reports_a_clean_repository() {
+    let repo = Fixture::repo();
+    repo.write(
+        "README.md",
+        "# Project\n\nRead the [guide](docs/guide.md).\n",
+    );
+    repo.write("docs/guide.md", "# Guide\n");
+    repo.commit("initial");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 0);
+    let run = &log["runs"][0];
+    assert_eq!(run["results"], json!([]));
+    assert_eq!(run["invocations"], json!([{"executionSuccessful": true}]));
+    assert_eq!(run["tool"]["driver"]["name"], "koke");
+    let rule_ids: Vec<&Value> = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| &rule["id"])
+        .collect();
+    assert_eq!(
+        rule_ids,
+        ["broken-link", "stale-path", "stale-command", "stale-env"]
+    );
+}
+
+#[test]
+fn sarif_reports_every_rule_with_code_point_columns_and_encoded_uris() {
+    let repo = Fixture::repo();
+    repo.write("package.json", r#"{"scripts": {"build": "tsc"}}"#);
+    repo.write(".env.example", "API_URL=\nOLD_API_KEY=\n");
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write(
+        "my docs/read me.md",
+        "# ガイド\n\n日本語の[リンク](missing.md)です。\n\n古いパス `src/old.rs` を参照。\n\n\
+         ```sh\nnpm run deploy\n```\n\n環境変数 `OLD_API_KEY` を設定。\n",
+    );
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+    repo.write(".env.example", "API_URL=\n");
+    repo.commit("rename source and drop key");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 1, "{log}");
+    let uri = "my%20docs/read%20me.md";
+    assert_eq!(
+        checked_sarif_results(&log),
+        [
+            summary("broken-link", uri, [3, 5, 3, 22]),
+            summary("stale-path", uri, [5, 6, 5, 18]),
+            summary("stale-command", uri, [8, 1, 8, 15]),
+            summary("stale-env", uri, [11, 6, 11, 19]),
+        ]
+    );
+}
+
+#[test]
+fn sarif_doubles_literal_braces_in_messages() {
+    let repo = Fixture::repo();
+    repo.write("README.md", "[brace](missing%7B0%7D.md)\n");
+    repo.commit("initial");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 1, "{log}");
+    assert_eq!(
+        log["runs"][0]["results"][0]["message"]["text"],
+        "link target `missing{{0}}.md` does not exist"
+    );
+}
+
+#[test]
+fn sarif_puts_the_shallow_clone_warning_in_tool_notifications() {
+    let origin = Fixture::repo();
+    origin.write("README.md", "# Project\n");
+    origin.commit("first");
+    origin.write("README.md", "# Project\n\nMore.\n");
+    origin.commit("second");
+    let clone = origin.shallow_clone();
+
+    let (code, log) = sarif_report(&clone.root().join("clone"), &[]);
+    assert_eq!(code, 0);
+    let notifications = log["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["descriptor"]["id"], "shallow-git-history");
+    assert_eq!(notifications[0]["level"], "warning");
+    assert!(
+        notifications[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Git history is shallow")
+    );
+}
+
+#[test]
+fn fix_with_sarif_reports_only_the_remaining_problems() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Old\n");
+    repo.write("gone.md", "# Gone\n");
+    repo.write("README.md", "[a](old.md) [b](gone.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "old.md", "renamed.md"]);
+    repo.git(&["rm", "--quiet", "gone.md"]);
+    repo.commit("rename and delete");
+
+    let (code, log) = sarif_report(repo.root(), &["--fix"]);
+    assert_eq!(code, 1, "{log}");
+    assert_eq!(repo.read("README.md"), "[a](renamed.md) [b](gone.md)\n");
+    assert_eq!(
+        checked_sarif_results(&log),
+        [summary("broken-link", "README.md", [1, 17, 1, 29])]
+    );
+
+    repo.write("README.md", "[a](old.md)\n");
+    let (code, log) = sarif_report(repo.root(), &["--fix"]);
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(repo.read("README.md"), "[a](renamed.md)\n");
+    assert_eq!(log["runs"][0]["results"], json!([]));
+}
