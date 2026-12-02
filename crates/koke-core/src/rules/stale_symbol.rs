@@ -14,21 +14,15 @@
 //! Fenced code blocks and Markdown in test data directories such as `fixtures/` are skipped.
 
 use crate::config::Config;
-use crate::git::RemovedSymbol;
+use crate::git::{RemovedSymbol, SymbolHistory};
 use crate::markdown::ParsedDocument;
 use crate::rules::is_test_fixture;
-use crate::snapshot::RepositorySnapshot;
 use crate::symbols::{SourceLanguage, SymbolRef, extract_symbol_candidates};
 use crate::types::{Diagnostic, Evidence, RepoPath, RuleId, Severity, SourceSpan};
 
 /// Reports symbols that `doc` refers to in inline code and whose definition was removed.
 #[must_use]
-pub fn check(
-    doc: &ParsedDocument,
-    snapshot: &RepositorySnapshot,
-    config: &Config,
-) -> Vec<Diagnostic> {
-    let history = &snapshot.git_symbols;
+pub fn check(doc: &ParsedDocument, history: &SymbolHistory, config: &Config) -> Vec<Diagnostic> {
     if history.is_empty()
         || config.is_stale_symbol_excluded(&doc.path)
         || is_test_fixture(&doc.path)
@@ -285,6 +279,6 @@ mod tests {
     fn empty_history_reports_nothing() {
         let snapshot = snapshot_with(&[("README.md", "`load_snapshot`\n")], &[]);
         let doc = &snapshot.documents[&path("README.md")];
-        assert_eq!(check(doc, &snapshot, &Config::default()), []);
+        assert_eq!(check(doc, &snapshot.git_symbols, &Config::default()), []);
     }
 }

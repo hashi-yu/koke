@@ -495,6 +495,54 @@ fn did_change_rechecks_unsaved_text_without_touching_disk() {
     );
 }
 
+const REMOVALS_README: &str = "# Demo\n\nSet `OLD_API_KEY` first.\nCall `load_snapshot()`.\n";
+
+/// A repository whose README predates removing `OLD_API_KEY` from `.env.example` and
+/// `load_snapshot` from `src/lib.rs`.
+fn removals_repo() -> Repo {
+    let repo = Repo::new();
+    repo.write(".env.example", "OLD_API_KEY=\nPORT_NUMBER=\n");
+    repo.write(
+        "src/lib.rs",
+        "pub fn load_snapshot() {}\n\npub fn keep_going() {}\n",
+    );
+    repo.write("README.md", REMOVALS_README);
+    repo.commit("initial");
+    repo.write(".env.example", "PORT_NUMBER=\n");
+    repo.write("src/lib.rs", "pub fn keep_going() {}\n");
+    repo.commit("remove");
+    repo
+}
+
+#[test]
+fn unsaved_lines_inserted_above_keep_stale_env_and_stale_symbol_diagnostics() {
+    let repo = removals_repo();
+    let (mut lsp, _) = Lsp::start(repo.root());
+    let uri = repo.uncanonicalized_uri("README.md");
+    let stale = |line| {
+        json!([
+            diagnostic(
+                "stale-env",
+                "environment variable `OLD_API_KEY` was removed from `.env.example`",
+                (line, 4),
+                (line, 17),
+            ),
+            diagnostic(
+                "stale-symbol",
+                "symbol `load_snapshot` was removed from `src/lib.rs`",
+                (line + 1, 5),
+                (line + 1, 22),
+            ),
+        ])
+    };
+
+    lsp.open(&uri, 1, REMOVALS_README);
+    assert_eq!(lsp.diagnostics(&uri), (stale(2), json!(1)));
+
+    lsp.change(&uri, 2, &format!("\n\n{REMOVALS_README}"));
+    assert_eq!(lsp.diagnostics(&uri), (stale(4), json!(2)));
+}
+
 #[test]
 fn did_save_reloads_the_repository_for_every_open_document() {
     let repo = renamed_repo();

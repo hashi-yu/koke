@@ -7,7 +7,9 @@ pub mod stale_path;
 pub mod stale_symbol;
 
 use crate::config::Config;
-use crate::markdown::ParsedDocument;
+use crate::git::{EnvKeyHistory, SymbolHistory};
+use crate::line_diff::remap_unchanged_lines;
+use crate::markdown::{ParsedDocument, parse_markdown};
 use crate::snapshot::RepositorySnapshot;
 use crate::types::{CheckReport, Diagnostic, HistoryState, RepoPath, ReportWarning, RuleId};
 
@@ -35,6 +37,60 @@ pub fn analyze_document(
     snapshot: &RepositorySnapshot,
     config: &Config,
 ) -> Vec<Diagnostic> {
+    analyze_with_history(
+        doc,
+        snapshot,
+        config,
+        &snapshot.git_env_keys,
+        &snapshot.git_symbols,
+    )
+}
+
+/// Checks `text`, an unsaved edit of the document at `path`, as [`analyze_document`] would.
+///
+/// `stale-env` and `stale-symbol` date lines with Git blame, which only knows the saved
+/// document. A line the edit keeps unchanged keeps the date of its saved copy wherever it moved,
+/// and a changed or new line counts as written now, as it will once saved.
+#[must_use]
+pub fn analyze_unsaved_document(
+    path: &RepoPath,
+    text: &str,
+    snapshot: &RepositorySnapshot,
+    config: &Config,
+) -> Vec<Diagnostic> {
+    let doc = parse_markdown(path.clone(), text);
+    let edited_saved = snapshot
+        .document_sources
+        .get(path)
+        .filter(|saved| *saved != text)
+        .filter(|_| {
+            snapshot.git_env_keys.has_stale_lines(path)
+                || snapshot.git_symbols.has_stale_lines(path)
+        });
+    let Some(saved) = edited_saved else {
+        return analyze_document(&doc, snapshot, config);
+    };
+    let saved_to_edited = remap_unchanged_lines(saved, text);
+    analyze_with_history(
+        &doc,
+        snapshot,
+        config,
+        &snapshot
+            .git_env_keys
+            .remap_document_lines(path, &saved_to_edited),
+        &snapshot
+            .git_symbols
+            .remap_document_lines(path, &saved_to_edited),
+    )
+}
+
+fn analyze_with_history(
+    doc: &ParsedDocument,
+    snapshot: &RepositorySnapshot,
+    config: &Config,
+    env_keys: &EnvKeyHistory,
+    symbols: &SymbolHistory,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for rule in RuleId::ALL
         .into_iter()
@@ -46,9 +102,9 @@ pub fn analyze_document(
             RuleId::StaleCommand => {
                 diagnostics.extend(stale_command::check(doc, snapshot, config));
             }
-            RuleId::StaleEnv => diagnostics.extend(stale_env::check(doc, snapshot, config)),
+            RuleId::StaleEnv => diagnostics.extend(stale_env::check(doc, env_keys, config)),
             RuleId::StaleSymbol => {
-                diagnostics.extend(stale_symbol::check(doc, snapshot, config));
+                diagnostics.extend(stale_symbol::check(doc, symbols, config));
             }
         }
     }
@@ -97,9 +153,12 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::parse_config;
-    use crate::git::{EnvKeyHistory, GitPathHistory, PathHistory, SymbolHistory};
+    use crate::git::{
+        EnvKeyHistory, GitPathHistory, PathHistory, RemovedEnvKey, RemovedSymbol, SymbolHistory,
+    };
     use crate::manifest::ManifestIndex;
     use crate::markdown::parse_markdown;
+    use crate::symbols::SymbolRef;
 
     pub(crate) fn path(value: &str) -> RepoPath {
         RepoPath::parse(value).unwrap()
@@ -223,6 +282,78 @@ pub(crate) mod tests {
             [("a.md", 1), ("a.md", 3), ("b.md", 1), ("b.md", 1)]
         );
         assert!(report.diagnostics[2].span.byte_start < report.diagnostics[3].span.byte_start);
+    }
+
+    const SAVED: &str = "# Guide\n\nSet `OLD_API_KEY`.\n\nCall `load_snapshot()`.\n";
+
+    /// `SAVED` as `README.md`, where Git blame dates line 3 before `OLD_API_KEY` was removed and
+    /// line 5 before `load_snapshot` was.
+    fn saved_snapshot() -> RepositorySnapshot {
+        let mut snapshot = snapshot_with(&[("README.md", SAVED)], &[]);
+        let env_removal = RemovedEnvKey {
+            env_file: path(".env.example"),
+            commit: "c-env".to_owned(),
+        };
+        snapshot.git_env_keys = EnvKeyHistory::new(
+            [("OLD_API_KEY".to_owned(), env_removal)].into(),
+            [(
+                path("README.md"),
+                [(3, ["OLD_API_KEY".to_owned()].into())].into(),
+            )]
+            .into(),
+        );
+        let symbol = SymbolRef::Bare("load_snapshot".to_owned());
+        let symbol_removal = RemovedSymbol {
+            source_file: path("src/lib.rs"),
+            commit: "c-symbol".to_owned(),
+        };
+        snapshot.git_symbols = SymbolHistory::new(
+            [(symbol.clone(), symbol_removal)].into(),
+            [(path("README.md"), [(5, [symbol].into())].into())].into(),
+        );
+        snapshot
+    }
+
+    fn unsaved(text: &str) -> Vec<(RuleId, usize)> {
+        analyze_unsaved_document(
+            &path("README.md"),
+            text,
+            &saved_snapshot(),
+            &Config::default(),
+        )
+        .iter()
+        .map(|d| (d.rule, d.span.start.line))
+        .collect()
+    }
+
+    #[test]
+    fn unsaved_text_equal_to_the_saved_document_reports_stale_lines_in_place() {
+        assert_eq!(
+            unsaved(SAVED),
+            [(RuleId::StaleEnv, 3), (RuleId::StaleSymbol, 5)]
+        );
+    }
+
+    #[test]
+    fn unsaved_lines_inserted_above_stale_lines_move_their_diagnostics_down() {
+        assert_eq!(
+            unsaved(&format!("New intro.\n\n{SAVED}")),
+            [(RuleId::StaleEnv, 5), (RuleId::StaleSymbol, 7)]
+        );
+    }
+
+    #[test]
+    fn unsaved_lines_deleted_above_stale_lines_move_their_diagnostics_up() {
+        assert_eq!(
+            unsaved(SAVED.strip_prefix("# Guide\n\n").unwrap()),
+            [(RuleId::StaleEnv, 1), (RuleId::StaleSymbol, 3)]
+        );
+    }
+
+    #[test]
+    fn editing_a_stale_line_clears_it_and_leaves_unchanged_lines_below() {
+        let edited = SAVED.replace("Set `OLD_API_KEY`.", "Set `OLD_API_KEY` first.");
+        assert_eq!(unsaved(&edited), [(RuleId::StaleSymbol, 5)]);
     }
 
     #[test]

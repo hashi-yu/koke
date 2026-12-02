@@ -255,6 +255,38 @@ impl<K: Ord, R> RemovalHistory<K, R> {
         self.stale_lines.is_empty()
     }
 
+    /// Returns whether some line of `doc` names a name that was removed after the line was
+    /// written.
+    #[must_use]
+    pub fn has_stale_lines(&self, doc: &RepoPath) -> bool {
+        self.stale_lines.contains_key(doc)
+    }
+
+    /// Returns this history for an edited copy of `doc`: each of its stale lines moves to the
+    /// line `saved_to_edited` maps it to, and a line it does not map is no longer stale.
+    #[must_use]
+    pub fn remap_document_lines(
+        &self,
+        doc: &RepoPath,
+        saved_to_edited: &BTreeMap<usize, usize>,
+    ) -> Self
+    where
+        K: Clone,
+        R: Clone,
+    {
+        let mut remapped = self.clone();
+        if let Some(lines) = remapped.stale_lines.remove(doc) {
+            let moved: StaleLinesByLine<K> = lines
+                .into_iter()
+                .filter_map(|(line, names)| Some((*saved_to_edited.get(&line)?, names)))
+                .collect();
+            if !moved.is_empty() {
+                remapped.stale_lines.insert(doc.clone(), moved);
+            }
+        }
+        remapped
+    }
+
     /// Returns whether one of `lines` of `doc` names `name` and was last changed before `name`
     /// was removed.
     #[must_use]

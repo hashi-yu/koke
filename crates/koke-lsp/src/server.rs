@@ -5,8 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use koke_core::config::{CONFIG_FILE, Config, load_config};
 use koke_core::git::ENV_TEMPLATE_NAMES;
 use koke_core::manifest::{CARGO_TOML, JUSTFILE_NAMES, MAKEFILE_NAMES, PACKAGE_JSON};
-use koke_core::markdown::parse_markdown;
-use koke_core::rules::analyze_document;
+use koke_core::rules::analyze_unsaved_document;
 use koke_core::snapshot::{RepositorySnapshot, is_markdown, load_snapshot};
 use koke_core::symbols::source_extensions;
 use koke_core::types::{Diagnostic, HistoryState, RepoPath};
@@ -51,11 +50,7 @@ impl LoadedWorkspace {
         if self.config.is_document_excluded(path) {
             return Vec::new();
         }
-        analyze_document(
-            &parse_markdown(path.clone(), text),
-            &self.snapshot,
-            &self.config,
-        )
+        analyze_unsaved_document(path, text, &self.snapshot, &self.config)
     }
 }
 

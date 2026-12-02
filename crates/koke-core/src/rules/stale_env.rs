@@ -12,20 +12,14 @@
 use std::collections::BTreeSet;
 
 use crate::config::Config;
-use crate::git::{RemovedEnvKey, ascii_identifiers};
+use crate::git::{EnvKeyHistory, RemovedEnvKey, ascii_identifiers};
 use crate::markdown::{CodeBlock, ParsedDocument};
 use crate::rules::is_test_fixture;
-use crate::snapshot::RepositorySnapshot;
 use crate::types::{Diagnostic, Evidence, RuleId, Severity, SourceSpan};
 
 /// Reports removed environment variables that `doc` still names in code.
 #[must_use]
-pub fn check(
-    doc: &ParsedDocument,
-    snapshot: &RepositorySnapshot,
-    config: &Config,
-) -> Vec<Diagnostic> {
-    let history = &snapshot.git_env_keys;
+pub fn check(doc: &ParsedDocument, history: &EnvKeyHistory, config: &Config) -> Vec<Diagnostic> {
     if history.is_empty() || config.is_stale_env_excluded(&doc.path) || is_test_fixture(&doc.path) {
         return Vec::new();
     }
@@ -301,7 +295,7 @@ mod tests {
     fn empty_history_reports_nothing() {
         let snapshot = snapshot_with(&[("README.md", "`OLD_API_KEY`\n")], &[]);
         let doc = &snapshot.documents[&path("README.md")];
-        assert_eq!(check(doc, &snapshot, &Config::default()), []);
+        assert_eq!(check(doc, &snapshot.git_env_keys, &Config::default()), []);
     }
 
     #[test]
