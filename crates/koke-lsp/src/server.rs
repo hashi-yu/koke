@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use koke_core::config::{CONFIG_FILE, Config, load_config};
@@ -163,7 +162,7 @@ impl Backend {
 /// Asks for every change to a file whose contents koke reads, and for any other file only when it
 /// appears or disappears, since links and paths can name any file.
 fn file_watch_registration() -> Registration {
-    let names = [PACKAGE_JSON, CARGO_TOML, ".gitignore"]
+    let names = [CONFIG_FILE, PACKAGE_JSON, CARGO_TOML, ".gitignore"]
         .into_iter()
         .chain(MAKEFILE_NAMES)
         .chain(JUSTFILE_NAMES)
@@ -172,13 +171,12 @@ fn file_watch_registration() -> Registration {
     let extensions = ["md", "markdown"]
         .into_iter()
         .chain(source_extensions())
-        .map(|extension| format!("**/*.{extension}"));
+        .map(|extension| format!("**/*.{}", ascii_case_insensitive_glob(extension)));
     let watch = |pattern: String, kind: WatchKind| FileSystemWatcher {
         glob_pattern: GlobPattern::String(pattern),
         kind: Some(kind),
     };
-    let watchers = iter::once(CONFIG_FILE.to_owned())
-        .chain(names)
+    let watchers = names
         .chain(extensions)
         .map(|pattern| watch(pattern, WatchKind::all()))
         .chain([watch(
@@ -193,6 +191,19 @@ fn file_watch_registration() -> Registration {
             DidChangeWatchedFilesRegistrationOptions { watchers }
         )),
     }
+}
+
+/// Spells `text` as an LSP glob that matches it in any ASCII case, such as `[mM][dD]` for `md`.
+fn ascii_case_insensitive_glob(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn is_inside_git_dir(uri: &Url) -> bool {
@@ -443,6 +454,54 @@ mod tests {
         assert!(!allows_quick_fix(Some(&quickfix_filter(&["source"]))));
         assert!(!allows_quick_fix(Some(&quickfix_filter(&["quickfix.foo"]))));
         assert!(!allows_quick_fix(Some(&[])));
+    }
+
+    /// Returns the watch kinds of every registered watcher whose glob matches `path`, matched
+    /// against the full path the way Neovim 0.11 matches a string glob.
+    fn watch_kinds(path: &str) -> Vec<WatchKind> {
+        let options = file_watch_registration().register_options.unwrap();
+        let options: DidChangeWatchedFilesRegistrationOptions =
+            serde_json::from_value(options).unwrap();
+        options
+            .watchers
+            .into_iter()
+            .filter(|watcher| {
+                let GlobPattern::String(pattern) = &watcher.glob_pattern else {
+                    panic!("relative glob pattern {:?}", watcher.glob_pattern);
+                };
+                globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .unwrap()
+                    .compile_matcher()
+                    .is_match(path)
+            })
+            .map(|watcher| watcher.kind.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn file_watchers_report_changes_to_every_file_koke_reads() {
+        for path in [
+            "/repo/koke.toml",
+            "/repo/README.md",
+            "/repo/TARGET.MD",
+            "/repo/docs/Guide.Markdown",
+            "/repo/src/ACTIVE.RS",
+            "/repo/web/App.TsX",
+            "/repo/package.json",
+            "/repo/tools/Makefile",
+            "/repo/.env.example",
+        ] {
+            assert!(
+                watch_kinds(path).contains(&WatchKind::all()),
+                "changes to {path} are not watched"
+            );
+        }
+        assert_eq!(
+            watch_kinds("/repo/assets/logo.png"),
+            [WatchKind::Create | WatchKind::Delete]
+        );
     }
 
     #[test]

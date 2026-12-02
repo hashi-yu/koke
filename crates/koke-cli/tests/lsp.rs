@@ -595,13 +595,13 @@ fn registered_file_watchers_recheck_open_documents() {
     let create_change_delete = 7;
     let create_delete = 5;
     for expected in [
-        json!({"globPattern": "koke.toml", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.md", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.markdown", "kind": create_change_delete}),
+        json!({"globPattern": "**/koke.toml", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.[mM][dD]", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.[mM][aA][rR][kK][dD][oO][wW][nN]", "kind": create_change_delete}),
         json!({"globPattern": "**/package.json", "kind": create_change_delete}),
         json!({"globPattern": "**/Makefile", "kind": create_change_delete}),
         json!({"globPattern": "**/.env.example", "kind": create_change_delete}),
-        json!({"globPattern": "**/*.rs", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.[rR][sS]", "kind": create_change_delete}),
         json!({"globPattern": "**/*", "kind": create_delete}),
     ] {
         assert!(

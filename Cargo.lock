@@ -566,6 +566,7 @@ dependencies = [
 name = "koke-lsp"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "koke-core",
  "serde_json",
  "tempfile",
