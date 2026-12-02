@@ -80,7 +80,8 @@ fn main() -> ExitCode {
             }
         },
         Command::Lsp => match koke_lsp::run_stdio() {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(koke_lsp::ExitStatus::Clean) => ExitCode::SUCCESS,
+            Ok(koke_lsp::ExitStatus::ExitedWithoutShutdown) => ExitCode::from(1),
             Err(error) => {
                 eprintln!("koke: error: {error}");
                 ExitCode::from(2)

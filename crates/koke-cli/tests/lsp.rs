@@ -240,6 +240,10 @@ impl Lsp {
 
     fn shutdown_leaving_stdin_open(mut self) -> ExitStatus {
         assert_eq!(self.request("shutdown", Value::Null), Value::Null);
+        self.exit_leaving_stdin_open()
+    }
+
+    fn exit_leaving_stdin_open(mut self) -> ExitStatus {
         self.notify("exit", Value::Null);
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -563,4 +567,11 @@ fn shutdown_and_exit_end_the_process_with_code_0() {
     let repo = renamed_repo();
     let (lsp, _) = Lsp::start(repo.root());
     assert_eq!(lsp.shutdown_leaving_stdin_open().code(), Some(0));
+}
+
+#[test]
+fn exit_without_shutdown_ends_the_process_with_code_1() {
+    let repo = renamed_repo();
+    let (lsp, _) = Lsp::start(repo.root());
+    assert_eq!(lsp.exit_leaving_stdin_open().code(), Some(1));
 }
