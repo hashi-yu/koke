@@ -11,6 +11,7 @@ use crate::LoadError;
 use crate::markdown::ParsedDocument;
 use crate::symbols::{
     SOURCE_PATHSPECS, SourceLanguage, extract_defined_symbols, extract_symbol_candidates,
+    is_symbol_candidate,
 };
 use crate::types::{HistoryState, RepoPath};
 
@@ -422,7 +423,9 @@ pub fn load_env_history<'a>(
         return Ok(EnvKeyHistory::default());
     }
     let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
-    let named = named_in_files(root, &other_files, |word| history.contains_key(word));
+    let named = named_in_files(root, &other_files, |word| {
+        is_env_key(word) && history.contains_key(word)
+    });
     history.retain(|key, _| !named.contains(key));
     if history.is_empty() {
         return Ok(EnvKeyHistory::default());
@@ -482,7 +485,9 @@ pub fn load_symbol_history<'a>(
         return Ok(SymbolHistory::default());
     }
     let other_files: Vec<&RepoPath> = other_files.into_iter().collect();
-    let named = named_in_files(root, &other_files, |word| candidates.contains(word));
+    let named = named_in_files(root, &other_files, |word| {
+        is_symbol_candidate(word) && candidates.contains(word)
+    });
     let candidates: Vec<&str> = candidates
         .into_iter()
         .filter(|symbol| !named.contains(*symbol))
