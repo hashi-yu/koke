@@ -139,15 +139,20 @@ fn missing_target(
     let (message, evidence, fix) = match snapshot.git_paths.get(&target) {
         Some(PathHistory::Renamed { to, commit }) => {
             let base_dir = doc.path.parent();
-            let new_path = if dest.path.starts_with('/') {
+            let mut new_path = if dest.path.starts_with('/') {
                 format!("/{to}")
             } else {
                 to.relative_to(base_dir.as_ref())
             };
-            let fix = link.dest_span.map(|span| TextEdit {
-                span,
-                replacement: encode_path(&new_path) + &dest.suffix(),
-            });
+            // Without `./`, `https:guide.md` would read as a URL.
+            if has_scheme(&new_path) {
+                new_path.insert_str(0, "./");
+            }
+            let replacement = encode_path(&new_path) + &dest.suffix();
+            let fix = link
+                .dest_span
+                .filter(|_| Destination::parse(&replacement).is_some())
+                .map(|span| TextEdit { span, replacement });
             (
                 format!("{noun} `{target}` was renamed to `{to}`"),
                 Evidence::PathRenamed {
@@ -186,13 +191,13 @@ fn missing_target(
 }
 
 /// Percent-encodes the characters that would end, escape, or entity-decode in a bare Markdown
-/// link destination.
+/// link destination, or make it read as a placeholder.
 fn encode_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for c in path.chars() {
         if matches!(
             c,
-            ' ' | '(' | ')' | '<' | '>' | '#' | '?' | '%' | '&' | '\\' | '"' | '\''
+            ' ' | '(' | ')' | '<' | '>' | '{' | '}' | '#' | '?' | '%' | '&' | '\\' | '"' | '\''
         ) || c.is_whitespace()
             || c.is_control()
         {
