@@ -10,7 +10,6 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use koke_core::config::load_config;
 use koke_core::fix::{FixSummary, apply_edits, collect_fixes};
-use koke_core::markdown::parse_markdown;
 use koke_core::rules::analyze_repository;
 use koke_core::snapshot::{RepositorySnapshot, load_snapshot};
 use koke_core::types::{CheckReport, Diagnostic, Evidence, ReportWarning};
@@ -31,8 +30,8 @@ enum Command {
     /// the repository's manifests no longer define, and environment variables removed from env
     /// templates such as `.env.example`.
     ///
-    /// With `--fix`, rewrites links and paths whose target was renamed, then reports the problems
-    /// that remain.
+    /// With `--fix`, rewrites the links and paths whose target was renamed and that koke can
+    /// rewrite safely, then reports the problems that remain.
     ///
     /// Exits 0 when no problems are found, 1 when problems are found, and 2 on errors.
     Check {
@@ -45,7 +44,7 @@ enum Command {
         /// Configuration file. Defaults to `koke.toml` in PATH when it exists.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
-        /// Rewrite renamed link targets and paths in place before reporting.
+        /// Rewrite renamed link targets and paths in place, where safe, before reporting.
         #[arg(long)]
         fix: bool,
     },
@@ -89,18 +88,20 @@ fn check(
     fix: bool,
 ) -> Result<CheckReport, Box<dyn Error>> {
     let config = load_config(root, config)?;
-    let mut snapshot = load_snapshot(root, &config)?;
-    let mut report = analyze_repository(&snapshot, &config);
-    let fixes = if fix {
-        let fixes = apply_fixes(root, &mut snapshot, &report)?;
-        // Spans of the remaining diagnostics moved, and a fixed link may now reach a heading
-        // its new target lacks.
-        if fixes.applied_edits > 0 {
-            report = analyze_repository(&snapshot, &config);
-        }
-        Some(fixes)
+    let snapshot = load_snapshot(root, &config)?;
+    let initial_report = analyze_repository(&snapshot, &config);
+    let (report, fixes) = if fix {
+        let prepared = prepare_fixes(root, &snapshot, &initial_report)?;
+        write_prepared_fixes(&prepared.fixed_files)?;
+        let report = if prepared.summary.applied_edits > 0 {
+            let post_fix_snapshot = load_snapshot(root, &config)?;
+            analyze_repository(&post_fix_snapshot, &config)
+        } else {
+            initial_report
+        };
+        (report, Some(prepared.summary))
     } else {
-        None
+        (initial_report, None)
     };
     let mut stdout = io::stdout().lock();
     match format {
@@ -127,39 +128,51 @@ fn check(
     Ok(report)
 }
 
-/// Applies every fix in `report` to disk and re-parses the fixed documents into `snapshot`.
-///
-/// Every file is edited in memory before any is written, so an edit that cannot be applied
-/// leaves the repository untouched.
-fn apply_fixes(
+struct PreparedFixes {
+    summary: FixSummary,
+    fixed_files: Vec<(PathBuf, String)>,
+}
+
+fn prepare_fixes(
     root: &Path,
-    snapshot: &mut RepositorySnapshot,
+    snapshot: &RepositorySnapshot,
     report: &CheckReport,
-) -> Result<FixSummary, Box<dyn Error>> {
+) -> Result<PreparedFixes, Box<dyn Error>> {
     let plan = collect_fixes(&report.diagnostics);
-    let mut fixed = Vec::with_capacity(plan.len());
+    let mut fixed_files = Vec::with_capacity(plan.len());
     for (path, edits) in &plan {
         let full_path = root.join(path.as_str());
         let source = fs::read_to_string(&full_path)
             .map_err(|error| format!("cannot read {}: {error}", full_path.display()))?;
-        let updated = apply_edits(&source, edits)
+        if snapshot.document_sources.get(path) != Some(&source) {
+            return Err(format!(
+                "cannot fix {}: file changed on disk while koke was running",
+                full_path.display()
+            )
+            .into());
+        }
+        let fixed = apply_edits(&source, edits)
             .map_err(|error| format!("cannot fix {}: {error}", full_path.display()))?;
-        fixed.push((path, full_path, updated));
+        fixed_files.push((full_path, fixed));
     }
-    for (path, full_path, updated) in fixed {
-        write_atomically(&full_path, &updated)
-            .map_err(|error| format!("cannot write {}: {error}", full_path.display()))?;
-        snapshot
-            .documents
-            .insert(path.clone(), parse_markdown(path.clone(), &updated));
-    }
-    Ok(FixSummary {
+    let summary = FixSummary {
         applied_edits: plan.values().map(Vec::len).sum(),
         modified_files: plan.into_keys().collect(),
+    };
+    Ok(PreparedFixes {
+        summary,
+        fixed_files,
     })
 }
 
-/// Replaces `path` with `contents` through a rename, keeping its permissions.
+fn write_prepared_fixes(fixed_files: &[(PathBuf, String)]) -> Result<(), Box<dyn Error>> {
+    for (path, contents) in fixed_files {
+        write_atomically(path, contents)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
     let permissions = fs::metadata(path)?.permissions();
     let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
@@ -259,5 +272,77 @@ fn plural(count: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{count} {noun}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use koke_core::config::Config;
+    use koke_core::types::{
+        HistoryState, LineCol, RepoPath, RuleId, Severity, SourceSpan, TextEdit,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const LINK: &str = "[a](old.md)\n";
+
+    fn renamed_link(file: &str) -> Diagnostic {
+        let start = LineCol { line: 1, column: 5 };
+        let span = SourceSpan {
+            byte_start: 4,
+            byte_end: 10,
+            start,
+            end: LineCol {
+                line: 1,
+                column: 11,
+            },
+        };
+        Diagnostic {
+            file: RepoPath::parse(file).unwrap(),
+            rule: RuleId::BrokenLink,
+            severity: Severity::Error,
+            span,
+            message: String::new(),
+            evidence: Evidence::PathRenamed {
+                old_path: RepoPath::parse("old.md").unwrap(),
+                new_path: RepoPath::parse("new.md").unwrap(),
+                commit: "c1".to_owned(),
+            },
+            fix: Some(TextEdit {
+                span,
+                replacement: "new.md".to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn fixes_write_nothing_when_a_file_changed_after_the_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.md"), LINK).unwrap();
+        fs::write(root.join("b.md"), LINK).unwrap();
+        let snapshot = load_snapshot(root, &Config::default()).unwrap();
+        let report = CheckReport {
+            history_state: HistoryState::Complete,
+            checked_files: 2,
+            warnings: Vec::new(),
+            diagnostics: vec![renamed_link("a.md"), renamed_link("b.md")],
+        };
+        let edited = format!("Edited meanwhile.\n{LINK}");
+        fs::write(root.join("b.md"), &edited).unwrap();
+
+        let result = prepare_fixes(root, &snapshot, &report)
+            .and_then(|prepared| write_prepared_fixes(&prepared.fixed_files));
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "cannot fix {}: file changed on disk while koke was running",
+                root.join("b.md").display()
+            )
+        );
+        assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), LINK);
+        assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), edited);
     }
 }

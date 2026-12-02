@@ -25,7 +25,7 @@ koke check [PATH] [--format human|json] [--config <FILE>] [--fix]
 
 Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/O error.
 
-`--fix` rewrites in place every link and path whose target Git history shows was renamed, then reports the problems that remain. The exit code reflects those remaining problems. Each file is replaced atomically and keeps its permissions, and no file is written if any fix does not apply cleanly. A second run changes nothing. With `--format json`, the report gains a `fixes` field with `applied_edits` and `modified_files`.
+`--fix` rewrites in place the links and paths whose target Git history shows was renamed and that koke can rewrite safely, then reports the problems that remain, including renamed links and paths it left alone. A link written with escapes such as `old\_guide.md`, or a path in inline code that is padded with spaces or would need a backtick, is reported but not rewritten. The exit code reflects those remaining problems. Each file is replaced atomically and keeps its permissions, and no file is written if any fix does not apply cleanly or a file it would rewrite changed while koke was running. A second run changes nothing. With `--format json`, the report gains a `fixes` field with `applied_edits` and `modified_files`.
 
 Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link stale-path -->`. A comment directly above a code block's opening fence silences the whole block.
 

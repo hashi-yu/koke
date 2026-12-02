@@ -1056,7 +1056,6 @@ fn stale_env_ignores_parallel_branch_note_after_merge() {
     assert_eq!(code, 0, "{report}");
 }
 
-/// A repository where `docs/old.md` became `docs/new.md` and `src/old.rs` became `src/main.rs`.
 fn repo_with_renames(readme: &str) -> Fixture {
     let repo = Fixture::repo();
     repo.write("docs/old.md", "# Old\n\n## Usage\n");
@@ -1243,4 +1242,82 @@ fn fix_preserves_file_permissions() {
     assert_eq!(repo.read("README.md"), "[usage](docs/new.md)\n");
     let mode = fs::metadata(&readme).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
+}
+
+#[test]
+fn fix_leaves_inline_code_it_cannot_respell_safely() {
+    let repo = Fixture::repo();
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write("README.md", "Run `src/old.rs`.\n");
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/a`b.rs"]);
+    repo.commit("rename");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "path `src/old.rs` was renamed to `src/a`b.rs`"
+    );
+    assert_eq!(diagnostics[0]["fix"], Value::Null);
+    assert_eq!(repo.read("README.md"), "Run `src/old.rs`.\n");
+
+    assert_eq!(json_fix_report(repo.root()), (code, report));
+    assert_eq!(repo.read("README.md"), "Run `src/old.rs`.\n");
+}
+
+#[test]
+fn fix_percent_encodes_characters_markdown_would_decode_in_a_link() {
+    let repo = Fixture::repo();
+    repo.write("docs/guide.md", "# Guide\n");
+    repo.write("README.md", "[guide](docs/guide.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "docs/guide.md", "docs/a&amp;b.md"]);
+    repo.commit("rename");
+
+    let output = koke(repo.root(), &["--fix"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(repo.read("README.md"), "[guide](docs/a%26amp;b.md)\n");
+
+    let (code, report) = json_fix_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["fixes"],
+        json!({"applied_edits": 0, "modified_files": []})
+    );
+    assert_eq!(repo.read("README.md"), "[guide](docs/a%26amp;b.md)\n");
+}
+
+#[test]
+fn fix_report_matches_an_immediate_check() {
+    let repo = Fixture::repo();
+    repo.write(".env.example", "OLD_API_KEY=\n");
+    repo.write("docs/old.md", "# Old\n");
+    repo.write(
+        "README.md",
+        "Set `OLD_API_KEY` as [setup](docs/old.md) says.\n",
+    );
+    repo.commit("initial");
+    repo.write(".env.example", "NEW_API_KEY=\n");
+    repo.git(&["mv", "docs/old.md", "docs/new.md"]);
+    repo.commit("rename setup and drop key");
+
+    let (fix_code, fix_report) = json_fix_report(repo.root());
+    assert_eq!(
+        repo.read("README.md"),
+        "Set `OLD_API_KEY` as [setup](docs/new.md) says.\n"
+    );
+    let (check_code, check_report) = json_report(repo.root());
+    assert_eq!(
+        (fix_code, &fix_report["diagnostics"]),
+        (check_code, &check_report["diagnostics"]),
+        "--fix: {fix_report}\ncheck: {check_report}"
+    );
+    assert_eq!((check_code, &check_report["diagnostics"]), (0, &json!([])));
 }
