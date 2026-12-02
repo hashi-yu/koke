@@ -1056,6 +1056,292 @@ fn stale_env_ignores_parallel_branch_note_after_merge() {
     assert_eq!(code, 0, "{report}");
 }
 
+fn symbols(report: &Value) -> Vec<(&str, &str)> {
+    report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(d["rule"], "stale-symbol", "{d}");
+            (
+                d["evidence"]["symbol"].as_str().unwrap(),
+                d["evidence"]["source_file"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn stale_symbol_reports_rust_items_deleted_or_renamed() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub mod legacy;\npub struct OldStruct;\nimpl OldStruct { pub fn new() -> Self { Self } }\n",
+    );
+    repo.write("src/legacy.rs", "pub fn load_snapshot() {}\n");
+    repo.write(
+        "README.md",
+        "# API\n\nCall `load_snapshot()`, then build `OldStruct::new()`.\n",
+    );
+    repo.commit("initial");
+    repo.write(
+        "src/lib.rs",
+        "pub struct RepoState;\nimpl RepoState { pub fn new() -> Self { Self } }\n",
+    );
+    let renamed = repo.commit("rename struct");
+    repo.git(&["rm", "--quiet", "src/legacy.rs"]);
+    let deleted = repo.commit("delete legacy module");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "symbol_removed", "symbol": "load_snapshot", "source_file": "src/legacy.rs", "commit": deleted}),
+            &json!({"kind": "symbol_removed", "symbol": "OldStruct", "source_file": "src/lib.rs", "commit": renamed}),
+        ]
+    );
+
+    let output = koke(repo.root(), &[]);
+    let root = repo.root().display();
+    let expected = format!(
+        "{root}/README.md:3:6 [stale-symbol] symbol `load_snapshot` was removed from `src/legacy.rs`\n  = removed in {}\n",
+        &deleted[..7]
+    );
+    assert!(
+        stdout(&output).starts_with(&expected),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn stale_symbol_reports_typescript_and_javascript_definitions() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/user.ts",
+        "export interface UserProps { name: string }\n\
+         export function createUser(): void {}\n\
+         export const parseConfig = () => ({});\n\
+         export function keep(): void {}\n",
+    );
+    repo.write(
+        "web/client.js",
+        "export class HttpClient {\n  fetchData() {}\n  close() {}\n}\n\
+         export class ApiService {\n  postData() {}\n}\n",
+    );
+    repo.write(
+        "README.md",
+        "Use `UserProps`, `createUser()`, and `parseConfig`.\n\n\
+         Call `HttpClient#fetchData` and `ApiService.postData()`.\n",
+    );
+    repo.commit("initial");
+    repo.write("src/user.ts", "export function keep(): void {}\n");
+    repo.write(
+        "web/client.js",
+        "export class HttpClient {\n  close() {}\n}\nexport class ApiService {}\n",
+    );
+    repo.commit("drop old API");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        symbols(&report),
+        [
+            ("UserProps", "src/user.ts"),
+            ("createUser", "src/user.ts"),
+            ("parseConfig", "src/user.ts"),
+            ("fetchData", "web/client.js"),
+            ("postData", "web/client.js"),
+        ]
+    );
+}
+
+#[test]
+fn stale_symbol_ignores_symbols_that_are_not_removed_definitions() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn moved_helper() {}\npub fn still_used() {}\n\
+         // TODO: replace legacy_comment_name\npub fn run() { let local_value = 1; }\n",
+    );
+    repo.write(
+        "src/app.ts",
+        "export function runApp() { const tempBuffer = 1; }\n",
+    );
+    repo.write(
+        "README.md",
+        "`moved_helper`, `still_used()`, `legacy_comment_name`, `local_value`, `tempBuffer`.\n\n\
+         `Config`, `Server`, `OLD_API_KEY`, `<symbol_name>`, `moved_helper.rs`, `still_used.toml`.\n\n\
+         ```rust\nold_block_fn();\n```\n",
+    );
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn run() {}\n");
+    repo.write("src/app.ts", "export function runApp() {}\n");
+    repo.write(
+        "src/moved.rs",
+        "pub fn moved_helper() {}\npub fn caller() { crate::still_used(); }\n",
+    );
+    repo.commit("move, inline, and tidy");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn stale_symbol_never_blames_a_commit_that_kept_the_definition() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn legacy_fn() {}\npub fn run() { legacy_fn(); }\n",
+    );
+    repo.write("README.md", "Call `legacy_fn()`.\n");
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn legacy_fn() {}\npub fn run() {}\n");
+    repo.commit("drop the call");
+    // Swapping the definition for a string keeps the occurrence count, so `git log -S` cannot
+    // see the commit that removed the definition.
+    repo.write(
+        "src/lib.rs",
+        "pub fn run() {}\nconst NOTE: &str = \"legacy_fn\";\n",
+    );
+    repo.commit("replace the definition with a note");
+    repo.write("src/lib.rs", "pub fn run() {}\n");
+    repo.commit("drop the note");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn stale_symbol_ignores_lines_written_in_or_after_the_removing_commit() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn old_loader() {}\npub fn old_parser() {}\n",
+    );
+    repo.write("README.md", "Call `old_loader()`.\n");
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn new_loader() {}\n");
+    repo.write(
+        "docs/migrate.md",
+        "`old_loader()` and `old_parser()` became `new_loader()`.\n",
+    );
+    repo.commit("replace loaders and explain");
+    repo.write("docs/later.md", "`old_parser` was removed.\n");
+    repo.commit("later note");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(symbols(&report), [("old_loader", "src/lib.rs")]);
+    assert_eq!(report["diagnostics"][0]["file"], "README.md");
+}
+
+#[test]
+fn stale_symbol_checks_a_subdirectory_root() {
+    let repo = Fixture::repo();
+    repo.write("sub/src/lib.rs", "pub fn old_entry() {}\n");
+    repo.write("sub/README.md", "Call `old_entry()`.\n");
+    repo.write("other/lib.rs", "pub fn other_entry() {}\n");
+    repo.commit("initial");
+    repo.write("sub/src/lib.rs", "pub fn new_entry() {}\n");
+    let removed = repo.commit("rename entry");
+
+    let (code, report) = json_report(&repo.root().join("sub"));
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "symbol_removed", "symbol": "old_entry", "source_file": "src/lib.rs", "commit": removed})
+        ]
+    );
+}
+
+#[test]
+fn stale_symbol_follows_renamed_source_files() {
+    let repo = Fixture::repo();
+    let body = "pub fn kept_one() {}\npub fn kept_two() {}\npub fn kept_three() {}\n";
+    repo.write("src/old.rs", &format!("{body}pub fn dropped_fn() {{}}\n"));
+    repo.write("README.md", "Call `dropped_fn()`.\n");
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+    repo.write("src/new.rs", body);
+    let removed = repo.commit("rename and drop");
+    assert!(
+        repo.git(&["show", "--name-status", "--format=", "HEAD"])
+            .starts_with('R')
+    );
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(
+        evidence(&report),
+        [
+            &json!({"kind": "symbol_removed", "symbol": "dropped_fn", "source_file": "src/old.rs", "commit": removed})
+        ]
+    );
+}
+
+#[test]
+fn stale_symbol_honors_exclude_and_suppression() {
+    let repo = Fixture::repo();
+    repo.write("src/lib.rs", "pub fn old_loader() {}\n");
+    repo.write("CHANGELOG.md", "- Added `old_loader`.\n");
+    repo.write(
+        "README.md",
+        "<!-- koke-ignore-next-line stale-symbol -->\nCall `old_loader()`.\n",
+    );
+    repo.write("docs/api.md", "Call `old_loader()`.\n");
+    repo.write("tests/fixtures/doc.md", "Call `old_loader()`.\n");
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn new_loader() {}\n");
+    repo.commit("rename loader");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(report["diagnostics"][0]["file"], "docs/api.md");
+
+    repo.write("koke.toml", "[stale-symbol]\nexclude = [\"docs/api.md\"]\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["diagnostics"][0]["file"], "CHANGELOG.md");
+
+    repo.write("koke.toml", "[rules]\nstale-symbol = false\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn stale_symbol_is_silent_in_a_shallow_clone() {
+    let origin = Fixture::repo();
+    origin.write("src/lib.rs", "pub fn old_loader() {}\n");
+    origin.write("README.md", "Call `old_loader()`.\n");
+    origin.commit("initial");
+    origin.write("src/lib.rs", "pub fn new_loader() {}\n");
+    origin.commit("rename loader");
+    let clone = origin.shallow_clone();
+    let root = clone.root().join("clone");
+
+    let output = koke(&root, &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).contains("code symbols removed from source files"));
+    assert_eq!(json_report(origin.root()).0, 1);
+}
+
+#[test]
+fn stale_symbol_handles_repositories_without_history() {
+    let dir = Fixture::plain();
+    dir.write("src/lib.rs", "pub fn new_loader() {}\n");
+    dir.write("README.md", "Call `old_loader()`.\n");
+    assert_eq!(json_report(dir.root()).0, 0);
+
+    let repo = Fixture::repo();
+    repo.write("README.md", "Call `old_loader()`.\n");
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 0, "{report}");
+}
+
 fn repo_with_renames(readme: &str) -> Fixture {
     let repo = Fixture::repo();
     repo.write("docs/old.md", "# Old\n\n## Usage\n");
