@@ -53,7 +53,7 @@ pub fn check(
     inline
         .chain(blocks)
         .filter(|(name, span)| {
-            history.predates_removal(&doc.path, span.start.line..=span.end.line, name)
+            history.predates_removal(&doc.path, span.start.line..=span.end.line, *name)
         })
         .filter_map(|(name, span)| {
             let removed = history.get(name)?;

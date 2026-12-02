@@ -27,8 +27,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Check Markdown files for broken links, heading anchors, stale file paths, commands that
-    /// the repository's manifests no longer define, and environment variables removed from env
-    /// templates such as `.env.example`.
+    /// the repository's manifests no longer define, environment variables removed from env
+    /// templates such as `.env.example`, and code symbols whose definition was removed from Rust,
+    /// TypeScript, or JavaScript files.
     ///
     /// With `--fix`, rewrites the links and paths whose target was renamed and that koke can
     /// rewrite safely, then reports the problems that remain.
@@ -261,7 +262,7 @@ fn write_diagnostic(out: &mut impl Write, root: &Path, diagnostic: &Diagnostic) 
         (Evidence::PathDeleted { commit, .. }, _) => {
             writeln!(out, "  = deleted in {}", short_sha(commit))
         }
-        (Evidence::EnvKeyRemoved { commit, .. }, _) => {
+        (Evidence::EnvKeyRemoved { commit, .. } | Evidence::SymbolRemoved { commit, .. }, _) => {
             writeln!(out, "  = removed in {}", short_sha(commit))
         }
         _ => Ok(()),

@@ -4,6 +4,7 @@ pub mod broken_link;
 pub mod stale_command;
 pub mod stale_env;
 pub mod stale_path;
+pub mod stale_symbol;
 
 use crate::config::Config;
 use crate::markdown::ParsedDocument;
@@ -13,12 +14,13 @@ use crate::types::{CheckReport, Diagnostic, HistoryState, RepoPath, ReportWarnin
 const SHALLOW_HISTORY_MESSAGE: &str = "Git history is shallow, so paths renamed or deleted \
     before the clone depth have no rename or deletion evidence: links to them are reported \
     without it, and file paths in inline code that name them are not reported. Environment \
-    variables removed from env templates before the clone depth are not reported either. Fetch \
-    full history (for example `fetch-depth: 0` in actions/checkout) for complete results.";
+    variables removed from env templates and code symbols removed from source files before the \
+    clone depth are not reported either. Fetch full history (for example `fetch-depth: 0` in \
+    actions/checkout) for complete results.";
 
 const FIXTURE_DIRS: [&str; 3] = ["fixtures", "__fixtures__", "testdata"];
 
-fn is_test_fixture(path: &RepoPath) -> bool {
+pub(crate) fn is_test_fixture(path: &RepoPath) -> bool {
     path.ancestors()
         .any(|dir| FIXTURE_DIRS.contains(&dir.file_name()))
 }
@@ -45,6 +47,9 @@ pub fn analyze_document(
                 diagnostics.extend(stale_command::check(doc, snapshot, config));
             }
             RuleId::StaleEnv => diagnostics.extend(stale_env::check(doc, snapshot, config)),
+            RuleId::StaleSymbol => {
+                diagnostics.extend(stale_symbol::check(doc, snapshot, config));
+            }
         }
     }
     diagnostics.retain(|diagnostic| {
@@ -92,7 +97,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::parse_config;
-    use crate::git::{EnvKeyHistory, GitPathHistory, PathHistory};
+    use crate::git::{EnvKeyHistory, GitPathHistory, PathHistory, SymbolHistory};
     use crate::manifest::ManifestIndex;
     use crate::markdown::parse_markdown;
 
@@ -134,6 +139,7 @@ pub(crate) mod tests {
             history_state: HistoryState::Complete,
             git_paths,
             git_env_keys: EnvKeyHistory::default(),
+            git_symbols: SymbolHistory::default(),
         }
     }
 
