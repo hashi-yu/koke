@@ -44,8 +44,9 @@ pub fn run_stdio() -> io::Result<()> {
     Ok(())
 }
 
-/// Forwards to the LSP service and signals when the client sends `exit`. Without it the server
-/// keeps reading stdin after `exit` until the next message or end of input.
+/// Forwards to the LSP service and signals `exit` as soon as it arrives. `tower-lsp` 0.20 checks
+/// for `exit` only before handling the next message, so its stdin loop otherwise keeps reading
+/// until the client sends another message or closes stdin.
 struct NotifyOnExit<S> {
     inner: S,
     exit: Arc<Notify>,

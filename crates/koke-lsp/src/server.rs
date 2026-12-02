@@ -1,5 +1,3 @@
-//! The LSP backend: workspace state and request handlers.
-
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -31,22 +29,64 @@ pub struct Backend {
 
 #[derive(Default)]
 struct Workspace {
-    /// Canonicalized when possible. `None` when the client named no `file://` workspace, in which
-    /// case every document is ignored.
     root: Option<PathBuf>,
-    config: Config,
-    /// The last successful load. A failed reload keeps it.
-    snapshot: Option<RepositorySnapshot>,
-    /// Markdown documents inside `root`, keyed by the URI the client sent.
+    loaded: Option<LoadedWorkspace>,
     open_docs: BTreeMap<Url, OpenDocument>,
+}
+
+struct LoadedWorkspace {
+    config: Config,
+    snapshot: RepositorySnapshot,
+}
+
+impl LoadedWorkspace {
+    fn analyze(&self, path: &RepoPath, text: &str) -> Vec<Diagnostic> {
+        if self.config.is_document_excluded(path) {
+            return Vec::new();
+        }
+        analyze_document(
+            &parse_markdown(path.clone(), text),
+            &self.snapshot,
+            &self.config,
+        )
+    }
 }
 
 struct OpenDocument {
     repo_path: RepoPath,
     version: i32,
     text: String,
-    /// Computed from `text`, whose byte offsets their spans address.
     diagnostics: Vec<Diagnostic>,
+}
+
+impl OpenDocument {
+    fn new(
+        repo_path: RepoPath,
+        version: i32,
+        text: String,
+        loaded: Option<&LoadedWorkspace>,
+    ) -> Self {
+        let mut doc = Self {
+            repo_path,
+            version,
+            text,
+            diagnostics: Vec::new(),
+        };
+        doc.recheck(loaded);
+        doc
+    }
+
+    fn replace_text(&mut self, version: i32, text: String, loaded: Option<&LoadedWorkspace>) {
+        self.version = version;
+        self.text = text;
+        self.recheck(loaded);
+    }
+
+    fn recheck(&mut self, loaded: Option<&LoadedWorkspace>) {
+        self.diagnostics = loaded.map_or_else(Vec::new, |loaded| {
+            loaded.analyze(&self.repo_path, &self.text)
+        });
+    }
 }
 
 impl Backend {
@@ -57,7 +97,6 @@ impl Backend {
         }
     }
 
-    /// Loads config and snapshot from disk off the async workers, logging failures to the client.
     async fn reload(&self, workspace: &mut Workspace) {
         let Some(root) = workspace.root.clone() else {
             return;
@@ -71,9 +110,9 @@ impl Backend {
         match loaded {
             Ok(Ok((config, snapshot))) => {
                 let was_shallow = workspace
-                    .snapshot
+                    .loaded
                     .as_ref()
-                    .is_some_and(|old| old.history_state == HistoryState::Shallow);
+                    .is_some_and(|old| old.snapshot.history_state == HistoryState::Shallow);
                 if snapshot.history_state == HistoryState::Shallow && !was_shallow {
                     self.client
                         .log_message(
@@ -84,8 +123,7 @@ impl Backend {
                         )
                         .await;
                 }
-                workspace.config = config;
-                workspace.snapshot = Some(snapshot);
+                workspace.loaded = Some(LoadedWorkspace { config, snapshot });
             }
             Ok(Err(error)) => {
                 self.client
@@ -100,18 +138,10 @@ impl Backend {
         }
     }
 
-    /// Reloads from disk, then re-checks and publishes every open document's current text.
-    async fn reload_and_publish_all(&self) {
-        let mut workspace = self.workspace.lock().await;
-        self.reload(&mut workspace).await;
-        let Workspace {
-            config,
-            snapshot,
-            open_docs,
-            ..
-        } = &mut *workspace;
-        for (uri, doc) in open_docs.iter_mut() {
-            doc.diagnostics = analyze(config, snapshot.as_ref(), &doc.repo_path, &doc.text);
+    async fn reload_and_publish_all(&self, workspace: &mut Workspace) {
+        self.reload(workspace).await;
+        for (uri, doc) in &mut workspace.open_docs {
+            doc.recheck(workspace.loaded.as_ref());
             self.publish(uri, doc).await;
         }
     }
@@ -128,23 +158,7 @@ impl Backend {
     }
 }
 
-/// Checks `text` as the document at `path`. Empty until a snapshot loads, and for documents the
-/// config excludes.
-fn analyze(
-    config: &Config,
-    snapshot: Option<&RepositorySnapshot>,
-    path: &RepoPath,
-    text: &str,
-) -> Vec<Diagnostic> {
-    match snapshot {
-        Some(snapshot) if !config.is_document_excluded(path) => {
-            analyze_document(&parse_markdown(path.clone(), text), snapshot, config)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Returns the first `file://` workspace folder, else the deprecated `rootUri`.
+/// The first local workspace folder, else the deprecated `rootUri`, canonicalized when possible.
 fn workspace_root(params: &InitializeParams) -> Option<PathBuf> {
     #[allow(deprecated)]
     let root_uri = params.root_uri.as_ref();
@@ -157,10 +171,8 @@ fn workspace_root(params: &InitializeParams) -> Option<PathBuf> {
     Some(path.canonicalize().unwrap_or(path))
 }
 
-/// Returns the repository path of the Markdown document at `uri` when it lies inside `root`.
-///
-/// The longest existing prefix of the path is canonicalized so symlinked spellings (such as
-/// macOS `/var` for `/private/var`) match a canonicalized `root`, even for unsaved new files.
+/// Returns the repository path of the Markdown document at `uri` inside the canonical `root`,
+/// even when `uri` spells a symlink such as macOS `/var` or names an unsaved file.
 #[must_use]
 pub fn uri_to_repo_path(root: &Path, uri: &Url) -> Option<RepoPath> {
     let path = canonicalize_existing_prefix(&uri.to_file_path().ok()?);
@@ -196,13 +208,11 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns whether a `context.only` filter admits Quick Fixes: no filter, the empty kind, or
-/// `quickfix` itself.
 fn allows_quick_fix(only: Option<&[CodeActionKind]>) -> bool {
     only.is_none_or(|kinds| {
         kinds
             .iter()
-            .any(|kind| kind.as_str().is_empty() || *kind == CodeActionKind::QUICKFIX)
+            .any(|kind| *kind == CodeActionKind::EMPTY || *kind == CodeActionKind::QUICKFIX)
     })
 }
 
@@ -238,7 +248,8 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        if self.workspace.lock().await.root.is_none() {
+        let mut workspace = self.workspace.lock().await;
+        if workspace.root.is_none() {
             self.client
                 .log_message(
                     MessageType::WARNING,
@@ -246,7 +257,7 @@ impl LanguageServer for Backend {
                 )
                 .await;
         }
-        self.reload_and_publish_all().await;
+        self.reload_and_publish_all(&mut workspace).await;
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -259,20 +270,15 @@ impl LanguageServer for Backend {
         else {
             return;
         };
-        if workspace.snapshot.is_none() {
+        if workspace.loaded.is_none() {
             self.reload(&mut workspace).await;
         }
-        let doc = OpenDocument {
-            diagnostics: analyze(
-                &workspace.config,
-                workspace.snapshot.as_ref(),
-                &repo_path,
-                &document.text,
-            ),
+        let doc = OpenDocument::new(
             repo_path,
-            version: document.version,
-            text: document.text,
-        };
+            document.version,
+            document.text,
+            workspace.loaded.as_ref(),
+        );
         self.publish(&document.uri, &doc).await;
         workspace.open_docs.insert(document.uri, doc);
     }
@@ -283,10 +289,7 @@ impl LanguageServer for Backend {
         };
         let mut workspace = self.workspace.lock().await;
         let Workspace {
-            config,
-            snapshot,
-            open_docs,
-            ..
+            loaded, open_docs, ..
         } = &mut *workspace;
         let uri = params.text_document.uri;
         let Some(doc) = open_docs.get_mut(&uri) else {
@@ -295,18 +298,18 @@ impl LanguageServer for Backend {
         if params.text_document.version < doc.version {
             return;
         }
-        doc.version = params.text_document.version;
-        doc.text = change.text;
-        doc.diagnostics = analyze(config, snapshot.as_ref(), &doc.repo_path, &doc.text);
+        doc.replace_text(params.text_document.version, change.text, loaded.as_ref());
         self.publish(&uri, doc).await;
     }
 
     async fn did_save(&self, _: DidSaveTextDocumentParams) {
-        self.reload_and_publish_all().await;
+        self.reload_and_publish_all(&mut *self.workspace.lock().await)
+            .await;
     }
 
     async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
-        self.reload_and_publish_all().await;
+        self.reload_and_publish_all(&mut *self.workspace.lock().await)
+            .await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -371,7 +374,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         fs::create_dir(root.join("docs")).unwrap();
-        // The URI spells the uncanonicalized temp path, as an editor might.
         let uri = |relative: &str| Url::from_file_path(dir.path().join(relative)).unwrap();
 
         assert_eq!(

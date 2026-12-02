@@ -52,8 +52,8 @@ enum Command {
     /// Run the Language Server over stdin and stdout.
     ///
     /// Publishes diagnostics for Markdown files open in the editor as they are opened, edited,
-    /// and saved, and offers Quick Fixes for renamed link targets and paths. The workspace folder
-    /// is the repository root, and its `koke.toml` applies.
+    /// and saved, and offers Quick Fixes for renamed link targets and paths. The first local
+    /// workspace folder, else `rootUri`, is the repository root, and its `koke.toml` applies.
     Lsp,
 }
 

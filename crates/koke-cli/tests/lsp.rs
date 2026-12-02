@@ -1,6 +1,3 @@
-//! End-to-end tests: the `koke lsp` binary driven over stdio with `Content-Length` framing,
-//! against real Git repositories in temporary directories.
-
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -27,7 +24,6 @@ fn hermetic(mut command: Command) -> Command {
     command
 }
 
-/// A Git repository in a temporary directory.
 struct Repo {
     dir: TempDir,
 }
@@ -75,8 +71,7 @@ impl Repo {
         self.git(&["commit", "--quiet", "--message", message]);
     }
 
-    /// The URI an editor would send for `relative`: the temp path as spelled, not canonicalized.
-    fn uri(&self, relative: &str) -> String {
+    fn uncanonicalized_uri(&self, relative: &str) -> String {
         format!("file://{}/{relative}", self.root().display())
     }
 }
@@ -84,8 +79,10 @@ impl Repo {
 const README: &str =
     "# Demo\n\n日本語 😀 [guide](guide.md)\nRun `src/old.rs` first.\nSee [setup](setup.md).\n";
 
-/// A repository whose history renames `guide.md` to `manual.md` and `src/old.rs` to
-/// `src/new.rs`, with a README that still names the old paths and links a missing `setup.md`.
+/// `日本語 😀 ` before the link is three one-unit characters, a space, a two-unit emoji, and a
+/// space: 7 UTF-16 units but 16 bytes.
+const LINK_UTF16_START: u32 = 7;
+
 fn renamed_repo() -> Repo {
     let repo = Repo::new();
     repo.write("guide.md", "# Guide\n\nHow to use the demo.\n");
@@ -101,12 +98,10 @@ fn renamed_repo() -> Repo {
     repo
 }
 
-/// A `koke lsp` child process and the messages it has sent.
 struct Lsp {
     child: Child,
     stdin: ChildStdin,
     incoming: Receiver<Value>,
-    /// Messages received while waiting for something else, oldest first.
     backlog: VecDeque<Value>,
     next_id: i64,
 }
@@ -139,7 +134,6 @@ impl Lsp {
         }
     }
 
-    /// Spawns the server and completes the handshake with `root` as the workspace folder.
     fn start(root: &Path) -> (Self, Value) {
         let mut lsp = Self::spawn();
         let uri = format!("file://{}", root.display());
@@ -152,7 +146,6 @@ impl Lsp {
             }),
         );
         lsp.notify("initialized", json!({}));
-        lsp.barrier();
         (lsp, result)
     }
 
@@ -166,7 +159,6 @@ impl Lsp {
         self.send(&message(None, method, params));
     }
 
-    /// Sends a request and returns its result, keeping messages that arrive first in the backlog.
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -183,15 +175,6 @@ impl Lsp {
         }
     }
 
-    /// Waits until the server has handled everything sent so far and returns the messages it
-    /// sent meanwhile. Every handler holds the workspace lock, so a response to a request sent
-    /// last arrives after every earlier handler's output.
-    fn barrier(&mut self) -> Vec<Value> {
-        let params = code_action_params("file:///koke-barrier.md", (0, 0), (0, 0), None);
-        assert_eq!(self.request("textDocument/codeAction", params), Value::Null);
-        self.backlog.drain(..).collect()
-    }
-
     fn recv(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {
             return message;
@@ -201,8 +184,6 @@ impl Lsp {
             .expect("koke lsp sent nothing within the timeout")
     }
 
-    /// Returns the next diagnostics published for `uri` and their document version, keeping
-    /// other messages in the backlog.
     fn diagnostics(&mut self, uri: &str) -> (Value, Value) {
         let mut skipped = Vec::new();
         loop {
@@ -257,8 +238,7 @@ impl Lsp {
         self.request("textDocument/codeAction", params)
     }
 
-    /// Sends `shutdown` and `exit` with stdin left open, and waits for the process to end.
-    fn shutdown(mut self) -> ExitStatus {
+    fn shutdown_leaving_stdin_open(mut self) -> ExitStatus {
         assert_eq!(self.request("shutdown", Value::Null), Value::Null);
         self.notify("exit", Value::Null);
         let deadline = Instant::now() + TIMEOUT;
@@ -279,7 +259,6 @@ impl Drop for Lsp {
     }
 }
 
-/// A JSON-RPC message, without `params` when they are null.
 fn message(id: Option<i64>, method: &str, params: Value) -> Value {
     let mut message = json!({"jsonrpc": "2.0", "method": method});
     if let Some(id) = id {
@@ -349,7 +328,7 @@ fn guide_renamed() -> Value {
     diagnostic(
         "broken-link",
         "link target `guide.md` was renamed to `manual.md`",
-        (2, 7),
+        (2, LINK_UTF16_START),
         (2, 24),
     )
 }
@@ -406,12 +385,10 @@ fn handshake_advertises_capabilities_and_server_info() {
 fn did_open_publishes_diagnostics_with_utf16_ranges() {
     let repo = renamed_repo();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let uri = repo.uri("README.md");
+    let uri = repo.uncanonicalized_uri("README.md");
 
     lsp.open(&uri, 1, README);
 
-    // Line 2 starts with `日本語 😀 `: three characters of one UTF-16 unit, a space, an emoji
-    // of two units, and a space, so the link starts at character 7, not byte 16.
     assert_eq!(
         lsp.diagnostics(&uri),
         (
@@ -425,7 +402,7 @@ fn did_open_publishes_diagnostics_with_utf16_ranges() {
 fn code_action_offers_quick_fixes_for_fixable_diagnostics_in_range() {
     let repo = renamed_repo();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let uri = repo.uri("README.md");
+    let uri = repo.uncanonicalized_uri("README.md");
     lsp.open(&uri, 1, README);
     lsp.diagnostics(&uri);
     let guide_fix = quick_fix(&uri, &guide_renamed(), ((2, 15), (2, 23)), "manual.md");
@@ -459,7 +436,7 @@ fn code_action_offers_quick_fixes_for_fixable_diagnostics_in_range() {
 fn did_change_rechecks_unsaved_text_without_touching_disk() {
     let repo = renamed_repo();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let uri = repo.uri("README.md");
+    let uri = repo.uncanonicalized_uri("README.md");
     lsp.open(&uri, 1, README);
     lsp.diagnostics(&uri);
 
@@ -499,8 +476,8 @@ fn did_change_rechecks_unsaved_text_without_touching_disk() {
 fn did_save_reloads_the_repository_for_every_open_document() {
     let repo = renamed_repo();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let readme = repo.uri("README.md");
-    let other = repo.uri("docs/other.md");
+    let readme = repo.uncanonicalized_uri("README.md");
+    let other = repo.uncanonicalized_uri("docs/other.md");
     lsp.open(&readme, 1, README);
     lsp.open(
         &other,
@@ -535,7 +512,7 @@ fn did_save_reloads_the_repository_for_every_open_document() {
 fn did_close_publishes_empty_diagnostics() {
     let repo = renamed_repo();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let uri = repo.uri("README.md");
+    let uri = repo.uncanonicalized_uri("README.md");
     lsp.open(&uri, 1, README);
     lsp.diagnostics(&uri);
 
@@ -554,28 +531,36 @@ fn non_markdown_and_out_of_workspace_documents_are_ignored() {
     let outside = TempDir::new().unwrap();
     fs::write(outside.path().join("notes.md"), "[x](missing.md)\n").unwrap();
     let (mut lsp, _) = Lsp::start(repo.root());
-    let source = repo.uri("src/new.rs");
+    let source = repo.uncanonicalized_uri("src/new.rs");
     let notes = format!("file://{}/notes.md", outside.path().display());
+
+    let uri = repo.uncanonicalized_uri("README.md");
 
     lsp.open(&source, 1, "// [x](missing.md)\n");
     lsp.open(&notes, 1, "[x](missing.md)\n");
     lsp.open("untitled:Untitled-1", 1, "[x](missing.md)\n");
+    lsp.open(&uri, 1, README);
 
-    let sent = lsp.barrier();
-    assert!(
-        sent.iter()
-            .all(|message| message["method"] != "textDocument/publishDiagnostics"),
-        "{sent:?}"
+    let first_published = loop {
+        let message = lsp.recv();
+        if message["method"] == "textDocument/publishDiagnostics" {
+            break message;
+        }
+    };
+    assert_eq!(first_published["params"]["uri"], uri);
+    assert_eq!(
+        first_published["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
     assert_eq!(lsp.code_actions(&notes, (0, 5), (0, 5), None), Value::Null);
-    let uri = repo.uri("README.md");
-    lsp.open(&uri, 1, README);
-    assert_eq!(lsp.diagnostics(&uri).0.as_array().unwrap().len(), 3);
 }
 
 #[test]
 fn shutdown_and_exit_end_the_process_with_code_0() {
     let repo = renamed_repo();
     let (lsp, _) = Lsp::start(repo.root());
-    assert_eq!(lsp.shutdown().code(), Some(0));
+    assert_eq!(lsp.shutdown_leaving_stdin_open().code(), Some(0));
 }
