@@ -54,6 +54,7 @@ enum Command {
 enum Format {
     Human,
     Json,
+    Sarif,
 }
 
 fn main() -> ExitCode {
@@ -122,6 +123,10 @@ fn check(
                 )?,
                 None => serde_json::to_writer_pretty(&mut stdout, &report)?,
             }
+            writeln!(stdout)?;
+        }
+        Format::Sarif => {
+            serde_json::to_writer_pretty(&mut stdout, &koke_core::sarif::to_sarif(&report))?;
             writeln!(stdout)?;
         }
     }

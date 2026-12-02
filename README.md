@@ -13,7 +13,7 @@ High-precision Markdown documentation rot checker — CLI + LSP.
 ## Usage
 
 ```bash
-koke check [PATH] [--format human|json] [--config <FILE>] [--fix]
+koke check [PATH] [--format human|json|sarif] [--config <FILE>] [--fix]
 ```
 
 `koke check` checks every Markdown file under `PATH` (default `.`) with these rules:
@@ -24,6 +24,8 @@ koke check [PATH] [--format human|json] [--config <FILE>] [--fix]
 - `stale-env`: environment variables in inline code and code blocks, such as `` `$OLD_API_KEY` ``, that Git history shows were removed from a `.env.example`, `.env.sample`, or `.env.template` file. A key is reported only when a commit removed it, no live template still defines it, even as a commented-out `# KEY=` line, and no file other than Markdown still names it, so a variable that code still reads is never reported. The line that names it must also be older than the removal: `git blame` must date it to a commit before the removing one, so a migration note written with or after the removal is not reported. Editing a value or commenting a key out is not a removal. Names without such history, such as `PATH` or `NODE_ENV`, are never reported, and neither are single words like `PORT`. `diff` and `patch` blocks and Markdown under `fixtures/` or `testdata/` are skipped.
 
 Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/O error.
+
+`--format sarif` prints a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) log for GitHub Code Scanning and other SARIF tools. Columns count Unicode code points, and file URIs are relative to `PATH`. The shallow-clone warning appears in `runs[0].invocations[0].toolExecutionNotifications` instead of on stderr. With `--fix`, the log lists only the problems that remain.
 
 `--fix` rewrites in place the links and paths whose target Git history shows was renamed and that have a safe automatic fix, then reports the problems that remain. Renamed links and paths without one stay reported, such as a link written with escapes like `old\_guide.md` or an inline code span that koke cannot edit in place safely. The exit code reflects those remaining problems. Before writing, koke validates every edit in memory and checks that each file it would rewrite still matches what it read. If any check fails, no file is written. Each modified file is replaced atomically and keeps its permissions. A second run changes nothing. With `--format json`, the report gains a `fixes` field with `applied_edits` and `modified_files`.
 

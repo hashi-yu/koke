@@ -1353,3 +1353,166 @@ fn fix_report_matches_an_immediate_check() {
     );
     assert_eq!((check_code, &check_report["diagnostics"]), (0, &json!([])));
 }
+
+fn sarif_report(root: &Path, args: &[&str]) -> (i32, Value) {
+    let output = koke(root, &[args, &["--format", "sarif"]].concat());
+    assert_eq!(stderr(&output), "");
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let keys: Vec<&String> = log.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["$schema", "runs", "version"]);
+    assert_eq!(
+        log["$schema"],
+        "https://json.schemastore.org/sarif-2.1.0.json"
+    );
+    assert_eq!(log["version"], "2.1.0");
+    assert_eq!(log["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(log["runs"][0]["columnKind"], "unicodeCodePoints");
+    assert_eq!(
+        log["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+    (output.status.code().unwrap(), log)
+}
+
+/// `(ruleId, uri, [startLine, startColumn, endLine, endColumn])` of each SARIF result, with
+/// `ruleIndex` checked against `tool.driver.rules`.
+fn sarif_results(log: &Value) -> Vec<(String, String, [u64; 4])> {
+    let run = &log["runs"][0];
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    run["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            let index = usize::try_from(result["ruleIndex"].as_u64().unwrap()).unwrap();
+            assert_eq!(rules[index]["id"], result["ruleId"], "{result}");
+            assert_eq!(result["level"], "error", "{result}");
+            assert_ne!(result["message"]["text"], "");
+            let location = &result["locations"][0]["physicalLocation"];
+            let region = &location["region"];
+            let position = ["startLine", "startColumn", "endLine", "endColumn"]
+                .map(|key| region[key].as_u64().unwrap());
+            (
+                result["ruleId"].as_str().unwrap().to_owned(),
+                location["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                position,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn sarif_reports_a_clean_repository() {
+    let repo = Fixture::repo();
+    repo.write(
+        "README.md",
+        "# Project\n\nRead the [guide](docs/guide.md).\n",
+    );
+    repo.write("docs/guide.md", "# Guide\n");
+    repo.commit("initial");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 0);
+    let run = &log["runs"][0];
+    assert_eq!(run["results"], json!([]));
+    assert_eq!(run["invocations"], json!([{"executionSuccessful": true}]));
+    assert_eq!(run["tool"]["driver"]["name"], "koke");
+    let rule_ids: Vec<&Value> = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| &rule["id"])
+        .collect();
+    assert_eq!(
+        rule_ids,
+        ["broken-link", "stale-path", "stale-command", "stale-env"]
+    );
+}
+
+#[test]
+fn sarif_reports_every_rule_with_code_point_columns_and_encoded_uris() {
+    let repo = Fixture::repo();
+    repo.write("package.json", r#"{"scripts": {"build": "tsc"}}"#);
+    repo.write(".env.example", "API_URL=\nOLD_API_KEY=\n");
+    repo.write("src/old.rs", "fn main() {}\n");
+    repo.write(
+        "my docs/read me.md",
+        "# ガイド\n\n日本語の[リンク](missing.md)です。\n\n古いパス `src/old.rs` を参照。\n\n\
+         ```sh\nnpm run deploy\n```\n\n環境変数 `OLD_API_KEY` を設定。\n",
+    );
+    repo.commit("initial");
+    repo.git(&["mv", "src/old.rs", "src/new.rs"]);
+    repo.write(".env.example", "API_URL=\n");
+    repo.commit("rename source and drop key");
+
+    let (code, log) = sarif_report(repo.root(), &[]);
+    assert_eq!(code, 1, "{log}");
+    let uri = "my%20docs/read%20me.md".to_owned();
+    assert_eq!(
+        sarif_results(&log),
+        [
+            ("broken-link".to_owned(), uri.clone(), [3, 5, 3, 22]),
+            ("stale-path".to_owned(), uri.clone(), [5, 6, 5, 18]),
+            ("stale-command".to_owned(), uri.clone(), [8, 1, 8, 15]),
+            ("stale-env".to_owned(), uri, [11, 6, 11, 19]),
+        ]
+    );
+}
+
+#[test]
+fn sarif_puts_the_shallow_clone_warning_in_tool_notifications() {
+    let origin = Fixture::repo();
+    origin.write("README.md", "# Project\n");
+    origin.commit("first");
+    origin.write("README.md", "# Project\n\nMore.\n");
+    origin.commit("second");
+    let clone = origin.shallow_clone();
+
+    let (code, log) = sarif_report(&clone.root().join("clone"), &[]);
+    assert_eq!(code, 0);
+    let notifications = log["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["descriptor"]["id"], "shallow-git-history");
+    assert_eq!(notifications[0]["level"], "warning");
+    assert!(
+        notifications[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Git history is shallow")
+    );
+}
+
+#[test]
+fn fix_with_sarif_reports_only_the_remaining_problems() {
+    let repo = Fixture::repo();
+    repo.write("old.md", "# Old\n");
+    repo.write("gone.md", "# Gone\n");
+    repo.write("README.md", "[a](old.md) [b](gone.md)\n");
+    repo.commit("initial");
+    repo.git(&["mv", "old.md", "renamed.md"]);
+    repo.git(&["rm", "--quiet", "gone.md"]);
+    repo.commit("rename and delete");
+
+    let (code, log) = sarif_report(repo.root(), &["--fix"]);
+    assert_eq!(code, 1, "{log}");
+    assert_eq!(repo.read("README.md"), "[a](renamed.md) [b](gone.md)\n");
+    assert_eq!(
+        sarif_results(&log),
+        [(
+            "broken-link".to_owned(),
+            "README.md".to_owned(),
+            [1, 17, 1, 29]
+        )]
+    );
+
+    repo.write("README.md", "[a](old.md)\n");
+    let (code, log) = sarif_report(repo.root(), &["--fix"]);
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(repo.read("README.md"), "[a](renamed.md)\n");
+    assert_eq!(log["runs"][0]["results"], json!([]));
+}
