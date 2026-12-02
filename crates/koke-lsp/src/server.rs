@@ -1,20 +1,26 @@
 use std::collections::BTreeMap;
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 
-use koke_core::config::{Config, load_config};
+use koke_core::config::{CONFIG_FILE, Config, load_config};
+use koke_core::git::ENV_TEMPLATE_NAMES;
+use koke_core::manifest::{CARGO_TOML, JUSTFILE_NAMES, MAKEFILE_NAMES, PACKAGE_JSON};
 use koke_core::markdown::parse_markdown;
 use koke_core::rules::analyze_document;
 use koke_core::snapshot::{RepositorySnapshot, is_markdown, load_snapshot};
+use koke_core::symbols::source_extensions;
 use koke_core::types::{Diagnostic, HistoryState, RepoPath};
 use tokio::sync::Mutex;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
     CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, DidChangeTextDocumentParams,
-    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, InitializeParams, InitializeResult, InitializedParams, MessageType,
-    SaveOptions, ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Url,
+    DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    FileSystemWatcher, GlobPattern, InitializeParams, InitializeResult, InitializedParams,
+    MessageType, Registration, SaveOptions, ServerCapabilities, ServerInfo,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, Url, WatchKind,
 };
 use tower_lsp::{Client, LanguageServer};
 
@@ -30,6 +36,7 @@ pub struct Backend {
 #[derive(Default)]
 struct Workspace {
     root: Option<PathBuf>,
+    supports_dynamic_watch: bool,
     loaded: Option<LoadedWorkspace>,
     open_docs: BTreeMap<Url, OpenDocument>,
 }
@@ -158,6 +165,46 @@ impl Backend {
     }
 }
 
+/// Asks for every change to a file whose contents koke reads, and for any other file only when it
+/// appears or disappears, since links and paths can name any file.
+fn file_watch_registration() -> Registration {
+    let names = [PACKAGE_JSON, CARGO_TOML, ".gitignore"]
+        .into_iter()
+        .chain(MAKEFILE_NAMES)
+        .chain(JUSTFILE_NAMES)
+        .chain(ENV_TEMPLATE_NAMES)
+        .map(|name| format!("**/{name}"));
+    let extensions = ["md", "markdown"]
+        .into_iter()
+        .chain(source_extensions())
+        .map(|extension| format!("**/*.{extension}"));
+    let watch = |pattern: String, kind: WatchKind| FileSystemWatcher {
+        glob_pattern: GlobPattern::String(pattern),
+        kind: Some(kind),
+    };
+    let watchers = iter::once(CONFIG_FILE.to_owned())
+        .chain(names)
+        .chain(extensions)
+        .map(|pattern| watch(pattern, WatchKind::all()))
+        .chain([watch(
+            "**/*".to_owned(),
+            WatchKind::Create | WatchKind::Delete,
+        )])
+        .collect();
+    Registration {
+        id: "koke-watch".to_owned(),
+        method: "workspace/didChangeWatchedFiles".to_owned(),
+        register_options: Some(serde_json::json!(
+            DidChangeWatchedFilesRegistrationOptions { watchers }
+        )),
+    }
+}
+
+fn is_inside_git_dir(uri: &Url) -> bool {
+    uri.path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| segment == ".git"))
+}
+
 /// The first local workspace folder, else the deprecated `rootUri`, canonicalized when possible.
 fn workspace_root(params: &InitializeParams) -> Option<PathBuf> {
     #[allow(deprecated)]
@@ -219,7 +266,18 @@ fn allows_quick_fix(only: Option<&[CodeActionKind]>) -> bool {
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
-        self.workspace.lock().await.root = workspace_root(&params);
+        let supports_dynamic_watch = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files)
+            .and_then(|watch| watch.dynamic_registration)
+            == Some(true);
+        {
+            let mut workspace = self.workspace.lock().await;
+            workspace.root = workspace_root(&params);
+            workspace.supports_dynamic_watch = supports_dynamic_watch;
+        }
         Ok(InitializeResult {
             server_info: Some(ServerInfo {
                 name: "koke".to_owned(),
@@ -258,6 +316,22 @@ impl LanguageServer for Backend {
                 .await;
         }
         self.reload_and_publish_all(&mut workspace).await;
+        let watch_files = workspace.root.is_some() && workspace.supports_dynamic_watch;
+        // The client may send requests before it answers, and their handlers need the lock.
+        drop(workspace);
+        if watch_files
+            && let Err(error) = self
+                .client
+                .register_capability(vec![file_watch_registration()])
+                .await
+        {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("koke: cannot watch files, so only saves recheck: {error}"),
+                )
+                .await;
+        }
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -307,7 +381,14 @@ impl LanguageServer for Backend {
             .await;
     }
 
-    async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        if params
+            .changes
+            .iter()
+            .all(|change| is_inside_git_dir(&change.uri))
+        {
+            return;
+        }
         self.reload_and_publish_all(&mut *self.workspace.lock().await)
             .await;
     }
@@ -367,6 +448,17 @@ mod tests {
         assert!(!allows_quick_fix(Some(&quickfix_filter(&["source"]))));
         assert!(!allows_quick_fix(Some(&quickfix_filter(&["quickfix.foo"]))));
         assert!(!allows_quick_fix(Some(&[])));
+    }
+
+    #[test]
+    fn git_dir_detection_matches_only_the_git_directory() {
+        let inside = |path: &str| is_inside_git_dir(&Url::parse(path).unwrap());
+        assert!(inside("file:///repo/.git/index.lock"));
+        assert!(inside("file:///repo/.git"));
+        assert!(inside("file:///repo/vendor/lib/.git/HEAD"));
+        assert!(!inside("file:///repo/.gitignore"));
+        assert!(!inside("file:///repo/docs/.github/guide.md"));
+        assert!(!inside("file:///repo/README.md"));
     }
 
     #[test]

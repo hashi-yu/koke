@@ -135,13 +135,17 @@ impl Lsp {
     }
 
     fn start(root: &Path) -> (Self, Value) {
+        Self::start_with_capabilities(root, &json!({}))
+    }
+
+    fn start_with_capabilities(root: &Path, capabilities: &Value) -> (Self, Value) {
         let mut lsp = Self::spawn();
         let uri = format!("file://{}", root.display());
         let result = lsp.request(
             "initialize",
             json!({
                 "processId": null,
-                "capabilities": {},
+                "capabilities": capabilities,
                 "workspaceFolders": [{"uri": uri, "name": "repo"}],
             }),
         );
@@ -184,21 +188,36 @@ impl Lsp {
             .expect("koke lsp sent nothing within the timeout")
     }
 
-    fn diagnostics(&mut self, uri: &str) -> (Value, Value) {
+    /// Returns the next message that `wanted` accepts, keeping the others in the backlog.
+    fn next_matching(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
         let mut skipped = Vec::new();
         loop {
             let message = self.recv();
-            if message["method"] == "textDocument/publishDiagnostics"
-                && message["params"]["uri"] == uri
-            {
+            if wanted(&message) {
                 for message in skipped.into_iter().rev() {
                     self.backlog.push_front(message);
                 }
-                let params = &message["params"];
-                return (params["diagnostics"].clone(), params["version"].clone());
+                return message;
             }
             skipped.push(message);
         }
+    }
+
+    fn diagnostics(&mut self, uri: &str) -> (Value, Value) {
+        let message = self.next_matching(|message| {
+            message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == uri
+        });
+        let params = &message["params"];
+        (params["diagnostics"].clone(), params["version"].clone())
+    }
+
+    /// Waits for the server to send a `method` request and answers it with a null result.
+    fn answer_server_request(&mut self, method: &str) -> Value {
+        let request = self
+            .next_matching(|message| message["method"] == method && message.get("id").is_some());
+        self.send(&json!({"jsonrpc": "2.0", "id": request["id"], "result": null}));
+        request["params"].clone()
     }
 
     fn open(&mut self, uri: &str, version: i64, text: &str) {
@@ -510,6 +529,56 @@ fn did_save_reloads_the_repository_for_every_open_document() {
         (json!([guide_renamed()]), json!(1))
     );
     assert_eq!(lsp.diagnostics(&other), (json!([]), json!(7)));
+}
+
+#[test]
+fn registered_file_watchers_recheck_open_documents() {
+    let repo = renamed_repo();
+    let capabilities =
+        json!({"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": true}}});
+    let (mut lsp, _) = Lsp::start_with_capabilities(repo.root(), &capabilities);
+
+    let params = lsp.answer_server_request("client/registerCapability");
+    let registrations = params["registrations"].as_array().unwrap();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(
+        registrations[0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    let watchers = registrations[0]["registerOptions"]["watchers"]
+        .as_array()
+        .unwrap();
+    let create_change_delete = 7;
+    let create_delete = 5;
+    for expected in [
+        json!({"globPattern": "koke.toml", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.md", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.markdown", "kind": create_change_delete}),
+        json!({"globPattern": "**/package.json", "kind": create_change_delete}),
+        json!({"globPattern": "**/Makefile", "kind": create_change_delete}),
+        json!({"globPattern": "**/.env.example", "kind": create_change_delete}),
+        json!({"globPattern": "**/*.rs", "kind": create_change_delete}),
+        json!({"globPattern": "**/*", "kind": create_delete}),
+    ] {
+        assert!(
+            watchers.contains(&expected),
+            "{expected} not in {watchers:?}"
+        );
+    }
+
+    let uri = repo.uncanonicalized_uri("README.md");
+    lsp.open(&uri, 1, README);
+    assert_eq!(lsp.diagnostics(&uri).0.as_array().unwrap().len(), 3);
+
+    repo.write("setup.md", "# Setup\n");
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": repo.uncanonicalized_uri("setup.md"), "type": 1}]}),
+    );
+    assert_eq!(
+        lsp.diagnostics(&uri),
+        (json!([guide_renamed(), old_rs_renamed()]), json!(1))
+    );
 }
 
 #[test]

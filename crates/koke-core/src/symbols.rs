@@ -29,11 +29,14 @@ const SOURCE_EXTENSIONS: [(&str, SourceLanguage); 9] = [
     ("cjs", SourceLanguage::JavaScript),
 ];
 
+/// The lower-case file extensions [`SourceLanguage::from_path`] recognizes, in any case.
+pub fn source_extensions() -> impl Iterator<Item = &'static str> {
+    SOURCE_EXTENSIONS.iter().map(|(extension, _)| *extension)
+}
+
 /// Git pathspecs that match every file [`SourceLanguage::from_path`] recognizes, in any case.
 pub fn source_pathspecs() -> impl Iterator<Item = String> {
-    SOURCE_EXTENSIONS
-        .iter()
-        .map(|(extension, _)| format!(":(icase)*.{extension}"))
+    source_extensions().map(|extension| format!(":(icase)*.{extension}"))
 }
 
 impl SourceLanguage {
