@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs `koke check` on real Git repositories and lists every stale-path, stale-command,
-# stale-env, and broken-link finding with its source line, so a reviewer can audit the corpus for false positives.
+# stale-env, stale-symbol, and broken-link finding with its source line, so a reviewer can audit
+# the corpus for false positives.
 #
 # Usage: scripts/verify-corpus.sh REPO [REPO...]
 #
@@ -10,7 +11,8 @@ set -uo pipefail
 if [ $# -eq 0 ]; then
   echo "usage: $0 REPO [REPO...]" >&2
   echo "Builds koke, checks each Git repository, and prints a summary plus every" >&2
-  echo "stale-path, stale-command, stale-env, and broken-link finding for false-positive review." >&2
+  echo "stale-path, stale-command, stale-env, stale-symbol, and broken-link finding for" >&2
+  echo "false-positive review." >&2
   exit 2
 fi
 if ! command -v jq >/dev/null; then
@@ -26,9 +28,10 @@ trap 'rm -rf "$work"' EXIT
 
 echo "koke $(git -C "$root" rev-parse --short HEAD)$(git -C "$root" diff --quiet HEAD || echo '+dirty')"
 echo
-row='%-16s %-13s %-9s %8s %8s %6s %12s %11s %14s %10s %9s\n'
+row='%-16s %-13s %-9s %8s %8s %6s %12s %11s %14s %10s %13s %9s\n'
 # shellcheck disable=SC2059
-printf "$row" repo head history rd-recs checked total broken-link stale-path stale-command stale-env warnings
+printf "$row" repo head history rd-recs checked total broken-link stale-path stale-command stale-env \
+  stale-symbol warnings
 
 status=0
 index=0
@@ -44,7 +47,7 @@ for repo in "$@"; do
   if [ $code -gt 1 ]; then
     status=2
     # shellcheck disable=SC2059
-    printf "$row" "$name" "$head" error - - - - - - - -
+    printf "$row" "$name" "$head" error - - - - - - - - -
     sed 's/^/    /' "$work/$index.err"
     continue
   fi
@@ -53,7 +56,7 @@ for repo in "$@"; do
     def count(rule): [.diagnostics[] | select(.rule == rule)] | length;
     [.history_state, $records, .checked_files, (.diagnostics | length),
      count("broken-link"), count("stale-path"), count("stale-command"), count("stale-env"),
-     (.warnings | length)] | map(tostring) | join(" ")' "$json")
+     count("stale-symbol"), (.warnings | length)] | map(tostring) | join(" ")' "$json")
 done
 
 index=0
@@ -61,7 +64,7 @@ for repo in "$@"; do
   index=$((index + 1))
   json="$work/$index.json"
   [ -s "$json" ] || continue
-  for rule in stale-path stale-command stale-env broken-link; do
+  for rule in stale-path stale-command stale-env stale-symbol broken-link; do
     findings=$(jq -r --arg rule "$rule" '
       .diagnostics[] | select(.rule == $rule)
       | [.file, (.span.start.line | tostring), (.span.start.column | tostring), .message,

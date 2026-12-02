@@ -22,6 +22,7 @@ koke check [PATH] [--format human|json|sarif] [--config <FILE>] [--fix]
 - `stale-path`: file paths in inline code, such as `` `src/old.rs:42` ``, that Git history shows were renamed or deleted. Rename fixes keep the original spelling and line reference. A path with no rename or deletion history is never reported, so placeholders like `path/to/file.ts` are ignored. Bare file names (`requirements.txt`) and paths in hidden directories (`.cargo/config`) usually name a kind of file, so they are checked only when written as `./name` or `/name`.
 - `stale-command`: commands in shell code blocks and inline code that run a script, target, recipe, or binary the repository does not define: `npm`, `pnpm`, `yarn`, or `bun run <script>`, `make <target>`, `just <recipe>`, and `cargo run --bin <name>`. A name counts as defined when any manifest of its kind in the repository defines it. In a block with `$ ` prompts, only prompted lines are commands, and a `cd` ends the block. A command is skipped when it may run elsewhere or resolve the name another way: an option such as `-C` or `--filter`, a placeholder such as `<script>` or `TARGET`, any Makefile with `include` or justfile with `import` in the repository, a nearer manifest of the same kind, or an example manifest shown in the same document. Prompt-less `console` blocks (output), Markdown under `fixtures/` or `testdata/`, a runner's own repository (such as Bun's for `bun run`), and `yarn run` or `bun run` names that may be dependency binaries are skipped too.
 - `stale-env`: environment variables in inline code and code blocks, such as `` `$OLD_API_KEY` ``, that Git history shows were removed from a `.env.example`, `.env.sample`, or `.env.template` file. A key is reported only when a commit removed it, no live template still defines it, even as a commented-out `# KEY=` line, and no file other than Markdown still names it, so a variable that code still reads is never reported. The line that names it must also be older than the removal: `git blame` must date it to a commit before the removing one, so a migration note written with or after the removal is not reported. Editing a value or commenting a key out is not a removal. Names without such history, such as `PATH` or `NODE_ENV`, are never reported, and neither are single words like `PORT`. `diff` and `patch` blocks and Markdown under `fixtures/` or `testdata/` are skipped.
+- `stale-symbol`: code symbols in inline code, such as `` `load_snapshot()` ``, `` `Config::load_old` ``, or `` `UserService.createUser` ``, whose definition Git history shows was removed from a Rust, TypeScript, or JavaScript file. Only compound names of five or more characters are checked, such as `load_snapshot`, `parseConfig`, or `TextEdit`. Single words like `Config`, all-caps names like `MAX_SIZE`, file names like `my_module.rs`, paths, and placeholders are never checked. A symbol is reported only when no file other than Markdown still names it, so a symbol that code still uses, defines elsewhere, or imports from a dependency is never reported. Tree-sitter must also find its definition (a function, method, type, constant, module, macro, or top-level `const`/`let`/`var`) in a source file before a commit and not after it. Removing a comment, a string, a call site, or a local variable is not a removal. As with `stale-env`, `git blame` must date the line that names it before the removal. Fenced code blocks and Markdown under `fixtures/` or `testdata/` are skipped.
 
 Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/O error.
 
@@ -31,7 +32,7 @@ Exit codes: `0` no problems, `1` problems found, `2` usage, configuration, or I/
 
 Silence the next line with `<!-- koke-ignore-next-line -->`, or only some rules with `<!-- koke-ignore-next-line broken-link stale-path -->`. A comment directly above a code block's opening fence silences the whole block.
 
-In a shallow clone, koke warns that rename and deletion evidence may be incomplete, and `stale-path` and `stale-env` cannot see paths or variables removed before the clone depth. Fetch full history (`fetch-depth: 0` in `actions/checkout`) in CI.
+In a shallow clone, koke warns that rename and deletion evidence may be incomplete, and `stale-path`, `stale-env`, and `stale-symbol` cannot see paths, variables, or symbols removed before the clone depth. Fetch full history (`fetch-depth: 0` in `actions/checkout`) in CI.
 
 ### Configuration
 
@@ -47,6 +48,7 @@ broken-link = true
 stale-path = true
 stale-command = true
 stale-env = true
+stale-symbol = true
 
 [stale-path]
 # Files where stale-path is off. These are the defaults; `exclude = []` checks every file.
@@ -58,6 +60,10 @@ exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
 
 [stale-env]
 # Files where stale-env is off, with the same defaults.
+exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
+
+[stale-symbol]
+# Files where stale-symbol is off, with the same defaults.
 exclude = ["CHANGELOG*.md", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md"]
 ```
 
@@ -75,4 +81,4 @@ cargo check
 cargo test
 ```
 
-To audit precision on real repositories, run `scripts/verify-corpus.sh REPO...`. It builds `koke`, checks each repository, and prints a summary table plus every `stale-path`, `stale-command`, `stale-env`, and `broken-link` finding with its source line.
+To audit precision on real repositories, run `scripts/verify-corpus.sh REPO...`. It builds `koke`, checks each repository, and prints a summary table plus every `stale-path`, `stale-command`, `stale-env`, `stale-symbol`, and `broken-link` finding with its source line.
