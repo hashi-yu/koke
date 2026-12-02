@@ -311,7 +311,8 @@ impl LanguageServer for Backend {
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
-        if self.workspace.lock().await.open_docs.remove(&uri).is_some() {
+        let mut workspace = self.workspace.lock().await;
+        if workspace.open_docs.remove(&uri).is_some() {
             self.client.publish_diagnostics(uri, Vec::new(), None).await;
         }
     }

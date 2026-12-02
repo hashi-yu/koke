@@ -70,7 +70,7 @@ Patterns follow `.gitignore` conventions and ignore case. A pattern without a `/
 
 ## Editor Integration (LSP)
 
-`koke lsp` runs a Language Server over stdin and stdout. It needs no editor extension: configure your editor to start `koke lsp` for Markdown files.
+`koke lsp` runs a Language Server over stdin and stdout. koke ships no editor extension: configure an editor that can start any language server command to run `koke lsp` for Markdown files.
 
 - Opening or editing a Markdown file checks the unsaved text and publishes diagnostics for it.
 - Saving a Markdown file rereads `koke.toml`, the repository's files, and Git history, then re-checks every open Markdown file. Other repository changes, such as a renamed heading in another file, show up after the next save.
@@ -101,7 +101,7 @@ name = "markdown"
 language-servers = ["marksman", "koke"]
 ```
 
-Zed starts only language servers that a Zed extension registers, and koke does not ship one yet.
+Zed's documentation describes adding a new language server only through a Zed extension, and koke does not ship one yet.
 
 ## Workspace Layout
 
