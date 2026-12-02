@@ -157,7 +157,9 @@ fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
     RepoPath::parse(&segments.join("/"))
 }
 
-pub(crate) fn is_markdown(path: &RepoPath) -> bool {
+/// Returns whether `path` names a Markdown file (`.md` or `.markdown`, ignoring case).
+#[must_use]
+pub fn is_markdown(path: &RepoPath) -> bool {
     Path::new(path.file_name())
         .extension()
         .and_then(|extension| extension.to_str())

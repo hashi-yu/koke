@@ -1,0 +1,15 @@
+[package]
+name = "koke-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Language Server for koke, a high-precision Markdown documentation rot checker"
+
+[dependencies]
+koke-core.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
+tower-lsp = "0.20.0"
+
+[lints]
+workspace = true
