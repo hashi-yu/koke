@@ -58,14 +58,12 @@ fn check_code(
 
     let (message, evidence, fix) = match fate {
         PathHistory::Renamed { to, commit } => {
+            let replacement = token.respell(base, to, doc_dir.as_ref()) + token.line_ref;
             // The content span covers any surrounding spaces, so only an unpadded token is fixed.
             let fix = code
                 .content_span
-                .filter(|_| text.len() == code.text.len())
-                .map(|span| TextEdit {
-                    span,
-                    replacement: token.respell(base, to, doc_dir.as_ref()) + token.line_ref,
-                });
+                .filter(|_| text.len() == code.text.len() && fits_in_code_span(&replacement))
+                .map(|span| TextEdit { span, replacement });
             (
                 format!("path `{old_path}` was renamed to `{to}`"),
                 Evidence::PathRenamed {
@@ -187,6 +185,13 @@ impl<'a> PathToken<'a> {
             }
         }
     }
+}
+
+/// A backtick would close the code span, and Markdown may strip a space at either end.
+fn fits_in_code_span(replacement: &str) -> bool {
+    !replacement.contains('`')
+        && !replacement.starts_with(char::is_whitespace)
+        && !replacement.ends_with(char::is_whitespace)
 }
 
 /// Splits a trailing line reference such as `:42`, `:42:7`, `:10-20`, `#L42`, or `#L10-L20`.
@@ -383,6 +388,24 @@ mod tests {
         );
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].fix, None);
+    }
+
+    #[test]
+    fn rename_that_would_break_the_code_span_is_reported_without_a_fix() {
+        for to in ["src/a`b.rs", "src/new.rs\u{a0}", "\u{3000}src/new.rs"] {
+            let diagnostics = check_file(
+                "README.md",
+                "`src/old.rs`\n",
+                &[to],
+                &[("src/old.rs", renamed(to))],
+            );
+            assert_eq!(
+                messages(&diagnostics),
+                [format!("path `src/old.rs` was renamed to `{to}`")],
+                "{to:?}"
+            );
+            assert_eq!(diagnostics[0].fix, None, "{to:?}");
+        }
     }
 
     #[test]

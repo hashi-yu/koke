@@ -107,10 +107,14 @@ pub(crate) mod tests {
     ) -> RepositorySnapshot {
         let live_files: BTreeSet<RepoPath> = files.iter().map(|(name, _)| path(name)).collect();
         let live_dirs = live_files.iter().flat_map(RepoPath::ancestors).collect();
-        let documents: BTreeMap<RepoPath, _> = files
+        let document_sources: BTreeMap<RepoPath, String> = files
             .iter()
             .filter(|(name, _)| Path::new(name).extension() == Some("md".as_ref()))
-            .map(|(name, source)| (path(name), parse_markdown(path(name), source)))
+            .map(|(name, source)| (path(name), (*source).to_owned()))
+            .collect();
+        let documents = document_sources
+            .iter()
+            .map(|(name, source)| (name.clone(), parse_markdown(name.clone(), source)))
             .collect();
         let sources = files
             .iter()
@@ -125,6 +129,7 @@ pub(crate) mod tests {
             live_files,
             live_dirs,
             documents,
+            document_sources,
             manifests,
             history_state: HistoryState::Complete,
             git_paths,

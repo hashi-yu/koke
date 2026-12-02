@@ -6,7 +6,6 @@ use serde::Serialize;
 
 use crate::types::{Diagnostic, RepoPath, TextEdit};
 
-/// An edit that cannot be applied to its source.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApplyEditError {
     #[error("edit {byte_start}..{byte_end} is out of bounds for a {len}-byte file")]
@@ -112,8 +111,7 @@ mod tests {
     use super::*;
     use crate::types::{Evidence, LineCol, RuleId, Severity, SourceSpan};
 
-    /// Line and column are irrelevant to applying an edit.
-    fn span(byte_start: usize, byte_end: usize) -> SourceSpan {
+    fn span_for_byte_range(byte_start: usize, byte_end: usize) -> SourceSpan {
         let origin = LineCol { line: 1, column: 1 };
         SourceSpan {
             byte_start,
@@ -125,7 +123,7 @@ mod tests {
 
     fn edit(byte_start: usize, byte_end: usize, replacement: &str) -> TextEdit {
         TextEdit {
-            span: span(byte_start, byte_end),
+            span: span_for_byte_range(byte_start, byte_end),
             replacement: replacement.to_owned(),
         }
     }
@@ -135,7 +133,7 @@ mod tests {
             file: RepoPath::parse(file).unwrap(),
             rule: RuleId::BrokenLink,
             severity: Severity::Error,
-            span: span(0, 0),
+            span: span_for_byte_range(0, 0),
             message: String::new(),
             evidence: Evidence::LinkTargetMissing {
                 target: String::new(),

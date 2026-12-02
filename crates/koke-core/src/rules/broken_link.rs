@@ -185,12 +185,20 @@ fn missing_target(
     }
 }
 
-/// Percent-encodes the characters that would end or break a bare Markdown link destination.
+/// Percent-encodes the characters that would end, escape, or entity-decode in a bare Markdown
+/// link destination.
 fn encode_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for c in path.chars() {
-        if matches!(c, ' ' | '(' | ')' | '<' | '>' | '#' | '?' | '%') {
-            let _ = write!(encoded, "%{:02X}", u32::from(c));
+        if matches!(
+            c,
+            ' ' | '(' | ')' | '<' | '>' | '#' | '?' | '%' | '&' | '\\' | '"' | '\''
+        ) || c.is_whitespace()
+            || c.is_control()
+        {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
         } else {
             encoded.push(c);
         }
@@ -432,6 +440,34 @@ mod tests {
         let diagnostics = check_file("docs/a.md", source, &[("new.md", "")], &history);
         let fix = diagnostics[0].fix.as_ref().unwrap();
         assert_eq!(apply(source, fix), "[a](/new.md)\n");
+    }
+
+    #[test]
+    fn renamed_target_fix_survives_markdown_escapes_and_entities() {
+        for (to, expected) in [
+            ("a&amp;b.md", "[a](a%26amp;b.md)\n"),
+            ("back\\slash.md", "[a](back%5Cslash.md)\n"),
+            ("it's \"q\".md", "[a](it%27s%20%22q%22.md)\n"),
+            ("tab\tnbsp\u{a0}.md", "[a](tab%09nbsp%C2%A0.md)\n"),
+            ("全角\u{3000}空白.md", "[a](全角%E3%80%80空白.md)\n"),
+        ] {
+            let history = [(
+                "old.md",
+                PathHistory::Renamed {
+                    to: path(to),
+                    commit: "c1".to_owned(),
+                },
+            )];
+            let files = [(to, "")];
+            let diagnostics = check_file("README.md", "[a](old.md)\n", &files, &history);
+            let fixed = apply("[a](old.md)\n", diagnostics[0].fix.as_ref().unwrap());
+            assert_eq!(fixed, expected, "{to:?}");
+            assert_eq!(
+                check_file("README.md", &fixed, &files, &history),
+                [],
+                "{to:?}"
+            );
+        }
     }
 
     #[test]
