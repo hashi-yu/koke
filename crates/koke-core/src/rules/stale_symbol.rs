@@ -83,7 +83,14 @@ mod tests {
     use crate::rules::tests::{path, snapshot_with};
 
     const POST_REMOVAL_LINE_MARKER: &str = "new:";
-    const REMOVED: [&str; 4] = ["load_snapshot", "OldStruct", "createUser", "fetchData"];
+    const REMOVED: [&str; 6] = [
+        "load_snapshot",
+        "OldStruct",
+        "createUser",
+        "fetchData",
+        "Config",
+        "OLD_API_KEY",
+    ];
 
     /// A snapshot where every line of `source` that names a removed symbol predates its removal,
     /// except lines containing [`POST_REMOVAL_LINE_MARKER`].
@@ -173,10 +180,10 @@ mod tests {
     }
 
     #[test]
-    fn ignores_file_names_placeholders_prose_and_code_blocks() {
+    fn ignores_file_names_placeholders_words_constants_prose_and_code_blocks() {
         let source = "`load_snapshot.rs`, `<load_snapshot>`, `$load_snapshot`,\n\
                       `load_snapshot = 1`, `src/load_snapshot`, `--load_snapshot`,\n\
-                      `OldStruct<T>`, `load_snapshots`, `my_load_snapshot`.\n\n\
+                      `OldStruct<T>`, `load_snapshots`, `my_load_snapshot`, `Config`, `OLD_API_KEY`.\n\n\
                       load_snapshot in prose.\n\n```rust\nload_snapshot();\n```\n";
         assert_eq!(found(&run(source)), []);
     }

@@ -311,6 +311,7 @@ mod tests {
             type UserId = string;
             enum Color { Red }
             namespace Legacy.Inner { export const nsValue = 1; }
+            namespace LegacyApi {}
             module OldModule {}
             declare module 'some-package' {}
             export const parseConfig = () => {};
@@ -323,6 +324,7 @@ mod tests {
             [
                 "BaseRepo",
                 "Color",
+                "LegacyApi",
                 "OldModule",
                 "UserId",
                 "UserProps",

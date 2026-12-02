@@ -1139,7 +1139,7 @@ fn stale_symbol_reports_typescript_and_javascript_definitions() {
     repo.write("src/user.ts", "export function keep(): void {}\n");
     repo.write(
         "web/client.js",
-        "export class HttpClient {\n  close() {}\n}\nexport class ApiService {}\n",
+        "export class HttpClient {\n  close() {}\n}\n",
     );
     repo.commit("drop old API");
 
@@ -1152,6 +1152,7 @@ fn stale_symbol_reports_typescript_and_javascript_definitions() {
             ("createUser", "src/user.ts"),
             ("parseConfig", "src/user.ts"),
             ("fetchData", "web/client.js"),
+            ("ApiService", "web/client.js"),
             ("postData", "web/client.js"),
         ]
     );
@@ -1171,9 +1172,7 @@ fn stale_symbol_ignores_symbols_that_are_not_removed_definitions() {
     );
     repo.write(
         "README.md",
-        "`moved_helper`, `still_used()`, `legacy_comment_name`, `local_value`, `tempBuffer`.\n\n\
-         `Config`, `Server`, `OLD_API_KEY`, `<symbol_name>`, `moved_helper.rs`, `still_used.toml`.\n\n\
-         ```rust\nold_block_fn();\n```\n",
+        "`moved_helper`, `still_used()`, `legacy_comment_name`, `local_value`, `tempBuffer`.\n",
     );
     repo.commit("initial");
     repo.write("src/lib.rs", "pub fn run() {}\n");
@@ -1186,6 +1185,30 @@ fn stale_symbol_ignores_symbols_that_are_not_removed_definitions() {
 
     let (code, report) = json_report(repo.root());
     assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn stale_symbol_checks_only_specific_symbol_references() {
+    let repo = Fixture::repo();
+    repo.write(
+        "src/lib.rs",
+        "pub fn old_loader() {}\npub struct Server;\npub const MAX_SIZE: u8 = 1;\n\
+         pub fn old_block_fn() {}\npub fn kept() {}\n",
+    );
+    repo.write(
+        "README.md",
+        "Call `old_loader()`.\n\n\
+         Not symbols: `old_loader.rs`, `<old_loader>`, `$old_loader`, `src/old_loader`,\n\
+         `Server`, `MAX_SIZE`, and old_loader in prose.\n\n```rust\nold_block_fn();\n```\n",
+    );
+    repo.commit("initial");
+    repo.write("src/lib.rs", "pub fn kept() {}\n");
+    repo.commit("drop old items");
+
+    let (code, report) = json_report(repo.root());
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(symbols(&report), [("old_loader", "src/lib.rs")]);
+    assert_eq!(report["diagnostics"][0]["span"]["start"]["line"], 1);
 }
 
 #[test]
